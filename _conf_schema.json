@@ -50,6 +50,22 @@
     "hint": "留空用当前会话正在用的聊天模型",
     "_special": "select_provider"
   },
+  "ai_comment_scope": {
+    "type": "string",
+    "default": "全部对局",
+    "options": [
+      "全部对局",
+      "只点评有高光的对局"
+    ],
+    "description": "哪些对局写点评",
+    "hint": "选「只点评有高光的对局」可以少调很多次模型；没点评的局用固定台词"
+  },
+  "ai_comment_daily_limit": {
+    "type": "int",
+    "default": 30,
+    "description": "每个会话每天最多写几条点评",
+    "hint": "0 表示不限；同一局再查看用存下来的点评，不计数"
+  },
   "weekly_hour": {
     "type": "int",
     "default": 10,

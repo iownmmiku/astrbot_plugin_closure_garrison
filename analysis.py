@@ -27,6 +27,26 @@ TOUGH = {"HARD", "ABYSS"}
 IRON_BOT = "char_618_acrbot"  # “暴躁铁皮”
 NUMERALS = "零一二三四五六七八九十"
 
+# ---- 门槛：都在这里，拿到真实数据（/卫戍 校准）后只改这一处 ----
+STREAK_MARK = 3  # 几连胜 / 几连败起算高光
+TROPHY_GATE = 500  # 奖杯每过这个整数关口算「突破」
+TROPHY_HISTORY_MIN = 3  # 之前至少有几局奖杯记录，才判断「新高」
+FIRST_CLEAR_HISTORY_MIN = 3  # 之前至少几局，才判断「首次通过某难度」
+KILL_RECORD_HISTORY_MIN = 5  # 之前至少几局，才判断「击杀新纪录」
+ACH_STREAK = 5  # 连胜达人
+ACH_VETERAN = 50  # 常驻卫戍：本赛季局数
+ACH_HUNTER = 20  # Boss 猎手：累计击杀 Boss
+ACH_IRON_EQUIPS = 6  # 铁皮满装
+ACH_ELITE_SQUAD = 4  # 全员精锐：阵容至少几人
+ACH_BONDS = 5  # 盟约大师：单局激活盟约数
+ACH_TEAM = 10  # 并肩作战：协同模拟局数
+ACH_NIGHT = (2, 5)  # 夜猫子：几点到几点（北京时间）
+ACH_DAILY_CLIMB = 200  # 一日千里：单日奖杯净涨
+
+# ---- 轮询分档：越久没打，越少去拉 ----
+ACTIVE_WINDOW = 2 * 3600  # 最近一局（或开启推送）在 2 小时内：按基础间隔
+RECENT_WINDOW = 24 * 3600  # 一天内：基础间隔的 3 倍，至少 15 分钟；再久：12 倍，至少 1 小时
+
 
 def is_win(record: dict) -> bool:
     return bool(record.get("completeState"))
@@ -173,21 +193,21 @@ def highlights(record: dict, previous, boss_names: dict, season_id: str = "") ->
         if is_win(earlier) != win:
             break
         run += 1
-    if run >= 3:
+    if run >= STREAK_MARK:
         found.append(f"{chinese_count(run)}连胜" if win else f"{chinese_count(run)}连败")
 
     after = trophy_after(record)
     earlier_trophies = [t for r in before if (t := trophy_after(r)) is not None]
-    if after is not None and len(earlier_trophies) >= 3:
+    if after is not None and len(earlier_trophies) >= TROPHY_HISTORY_MIN:
         peak = max(earlier_trophies)
         if after > peak:
-            gate = after // 500 * 500
-            if gate >= 500 and peak < gate:
+            gate = after // TROPHY_GATE * TROPHY_GATE
+            if gate >= TROPHY_GATE and peak < gate:
                 found.append(f"奖杯突破 {gate}")
             else:
                 found.append(f"奖杯新高 {after}")
 
-    if win and len(before) >= 3:
+    if win and len(before) >= FIRST_CLEAR_HISTORY_MIN:
         label = difficulty_label(record, season_id)
         if not any(is_win(r) and difficulty_label(r, season_id) == label for r in before):
             found.append(f"首次通过{label}")
@@ -202,7 +222,7 @@ def highlights(record: dict, previous, boss_names: dict, season_id: str = "") ->
             break
 
     kills = number(record.get("killCnt"))
-    if len(before) >= 5 and kills > max(number(r.get("killCnt")) for r in before):
+    if len(before) >= KILL_RECORD_HISTORY_MIN and kills > max(number(r.get("killCnt")) for r in before):
         found.append(f"击杀新纪录 {kills}")
     return found[:3]
 
@@ -230,14 +250,14 @@ def achievements(records, boss_names: dict) -> list[Achievement]:
     }
     tough_wins = sum(1 for r in ordered if is_win(r) and r.get("modeDifficulty") in TOUGH)
     iron_full = any(
-        len(list(equipment_ids(member))) >= 6
+        len(list(equipment_ids(member))) >= ACH_IRON_EQUIPS
         for r in ordered
         for member in r.get("chessSquad") or ()
         if ((member.get("chessInfo") or {}).get("charId") or member.get("charId")) == IRON_BOT
     )
     all_elite = any(
         is_win(r)
-        and len(r.get("chessSquad") or ()) >= 4
+        and len(r.get("chessSquad") or ()) >= ACH_ELITE_SQUAD
         and all(number(m.get("mergeLevel")) > 0 for m in r.get("chessSquad") or ())
         for r in ordered
     )
@@ -245,23 +265,28 @@ def achievements(records, boss_names: dict) -> list[Achievement]:
         (sum(1 for b in r.get("bondInfo") or () if b.get("activate")) for r in ordered), default=0
     )
     multi = sum(1 for r in ordered if r.get("modeType") == "MULTI")
-    night = sum(1 for r in ordered if 2 <= local_time(r).hour < 5)
+    night = sum(1 for r in ordered if ACH_NIGHT[0] <= local_time(r).hour < ACH_NIGHT[1])
     daily: dict[date, int] = defaultdict(int)
     for r in ordered:
         daily[local_time(r).date()] += trophy_delta(r)
     best_day = max(daily.values(), default=0)
     return [
-        Achievement("streak", "连胜达人", "达成 5 连胜", longest >= 5, f"最长 {longest} 连胜" if longest else ""),
-        Achievement("veteran", "常驻卫戍", "本赛季打满 50 局", total >= 50, f"{total} 局"),
-        Achievement("hunter", "Boss 猎手", "累计击杀 20 个 Boss", boss_kills >= 20, f"已击杀 {boss_kills}"),
+        Achievement("streak", "连胜达人", f"达成 {ACH_STREAK} 连胜", longest >= ACH_STREAK,
+                    f"最长 {longest} 连胜" if longest else ""),
+        Achievement("veteran", "常驻卫戍", f"本赛季打满 {ACH_VETERAN} 局", total >= ACH_VETERAN, f"{total} 局"),
+        Achievement("hunter", "Boss 猎手", f"累计击杀 {ACH_HUNTER} 个 Boss", boss_kills >= ACH_HUNTER,
+                    f"已击杀 {boss_kills}"),
         Achievement("hidden", "隐藏猎人", "击杀任意隐藏 Boss", bool(hidden_kills), "、".join(sorted(hidden_kills))),
         Achievement("tough", "绝境征服者", "通过绝境或终极模拟", tough_wins > 0, f"{tough_wins} 次" if tough_wins else ""),
-        Achievement("iron", "铁皮满装", "暴躁铁皮装满 6 件装备", iron_full),
+        Achievement("iron", "铁皮满装", f"暴躁铁皮装满 {ACH_IRON_EQUIPS} 件装备", iron_full),
         Achievement("elite", "全员精锐", "阵容全部精锐并获胜", all_elite),
-        Achievement("bonds", "盟约大师", "单局激活 5 个盟约", most_bonds >= 5, f"最多 {most_bonds} 个" if most_bonds else ""),
-        Achievement("team", "并肩作战", "打满 10 局协同模拟", multi >= 10, f"{multi} 局" if multi else ""),
-        Achievement("night", "夜猫子", "凌晨 2 点到 5 点打完一局", night > 0, f"{night} 局" if night else ""),
-        Achievement("climb", "一日千里", "一天之内奖杯净涨 200", best_day >= 200, f"单日最多 +{best_day}" if best_day > 0 else ""),
+        Achievement("bonds", "盟约大师", f"单局激活 {ACH_BONDS} 个盟约", most_bonds >= ACH_BONDS,
+                    f"最多 {most_bonds} 个" if most_bonds else ""),
+        Achievement("team", "并肩作战", f"打满 {ACH_TEAM} 局协同模拟", multi >= ACH_TEAM, f"{multi} 局" if multi else ""),
+        Achievement("night", "夜猫子", f"凌晨 {ACH_NIGHT[0]} 点到 {ACH_NIGHT[1]} 点打完一局", night > 0,
+                    f"{night} 局" if night else ""),
+        Achievement("climb", "一日千里", f"一天之内奖杯净涨 {ACH_DAILY_CLIMB}", best_day >= ACH_DAILY_CLIMB,
+                    f"单日最多 +{best_day}" if best_day > 0 else ""),
     ]
 
 
@@ -419,3 +444,54 @@ def compare(left, right, boss_names: dict) -> list[Metric]:
         Metric("平均时长", a["avg_duration"], b["avg_duration"],
                f"{a['avg_duration'] / 60:.1f} 分", f"{b['avg_duration'] / 60:.1f} 分", None),
     ]
+
+
+# ---- 轮询分档 ----
+def poll_interval(now: float, last_game: int, since: int, base: int) -> int:
+    """开了推送的人多久拉一次：最近打过（或刚开推送）按基础间隔，越久没打越少拉。"""
+    idle = now - max(last_game or 0, since or 0)
+    if idle < ACTIVE_WINDOW:
+        return base
+    if idle < RECENT_WINDOW:
+        return max(900, base * 3)
+    return max(3600, base * 12)
+
+
+# ---- 校准：把真实数据的分布打出来，用来调上面的门槛 ----
+def _spread(values) -> str:
+    values = sorted(values)
+    if not values:
+        return "无数据"
+    pick = lambda q: values[min(len(values) - 1, int(q * (len(values) - 1) + 0.5))]  # noqa: E731
+    return f"最小 {values[0]} · 中位 {pick(0.5)} · 九成 {pick(0.9)} · 最大 {values[-1]}"
+
+
+def calibration(records, boss_names: dict) -> str:
+    ordered = oldest_first(records)
+    if not ordered:
+        return "本赛季还没有对局，打几局再来。"
+    deltas = [trophy_delta(r) for r in ordered]
+    daily: dict[date, int] = defaultdict(int)
+    for r in ordered:
+        daily[local_time(r).date()] += trophy_delta(r)
+    bosses = [sum(1 for b in r.get("acBossInfo") or () if b.get("isKilled")) for r in ordered]
+    bonds = [sum(1 for b in r.get("bondInfo") or () if b.get("activate")) for r in ordered]
+    squads = [len(r.get("chessSquad") or ()) for r in ordered]
+    modes = Counter(f"{r.get('modeType')}/{r.get('modeDifficulty')}" for r in ordered)
+    trophies = [t for r in ordered if (t := trophy_after(r)) is not None]
+    earned = [a.name for a in achievements(ordered, boss_names) if a.earned]
+    fields = sorted({key for r in ordered for key in r})
+    return "\n".join([
+        f"卫戍校准数据（本赛季 {len(ordered)} 局，把这段发给开发者调门槛）",
+        f"击杀：{_spread([number(r.get('killCnt')) for r in ordered])}",
+        f"奖杯：{_spread(trophies)}",
+        f"每局奖杯变化：{_spread(deltas)}",
+        f"单日奖杯净变化：{_spread(list(daily.values()))}",
+        f"每局击杀 Boss：{_spread(bosses)}，累计 {sum(bosses)}",
+        f"每局激活盟约：{_spread(bonds)}",
+        f"阵容人数：{_spread(squads)}",
+        f"时长（分）：{_spread([duration(r) // 60 for r in ordered])}",
+        f"最长连胜 {longest_win_streak(ordered)}；模式/难度：{dict(modes.most_common(6))}",
+        f"现有门槛下已得成就：{'、'.join(earned) or '无'}",
+        f"记录字段：{', '.join(fields)}",
+    ])

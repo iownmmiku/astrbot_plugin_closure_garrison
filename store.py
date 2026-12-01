@@ -169,6 +169,34 @@ class WeishuStore:
             ).fetchall()
         return [json.loads(row["body"]) for row in rows]
 
+    def latest_end(self, uid: str, season: str) -> int:
+        """存档里最近一局的结束时间（秒），没有就是 0。"""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT MAX(end_ts) AS last FROM matches WHERE uid=? AND season=?", (uid, season)
+            ).fetchone()
+        return int(row["last"] or 0)
+
+    def prune_seasons(self, uid: str, keep: int = 2) -> int:
+        """只保留最近 keep 个赛季的存档，删掉更早的对局、拉取记录和对应的点评，返回删掉的赛季数。"""
+        with self.connect() as conn:
+            seasons = [
+                row["season"]
+                for row in conn.execute(
+                    "SELECT season FROM matches WHERE uid=? GROUP BY season ORDER BY MAX(end_ts) DESC", (uid,)
+                )
+            ]
+            old = seasons[keep:]
+            for season in old:
+                conn.execute("DELETE FROM matches WHERE uid=? AND season=?", (uid, season))
+                conn.execute("DELETE FROM fetches WHERE uid=? AND season=?", (uid, season))
+            if old:
+                conn.execute(
+                    "DELETE FROM comments WHERE uid=? AND key NOT IN (SELECT key FROM matches WHERE uid=?)",
+                    (uid, uid),
+                )
+        return len(old)
+
     def last_fetch(self, uid: str, season: str) -> int:
         with self.connect() as conn:
             row = conn.execute(

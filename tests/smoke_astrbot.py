@@ -225,6 +225,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
             self.auth_fail: set[str] = set()
             self.dropped: list[str] = []
             self.history_calls = 0
+            self.fail_next = None
 
         async def get_arknights_binding(self, cred):
             uid, nickname = self.roles[cred]
@@ -242,6 +243,9 @@ async def run_smoke(isolation: Path, out: Path) -> None:
             assert season_id == "act3autochess"
             self.history_calls += 1
             await asyncio.sleep(0.05)
+            if self.fail_next is not None:
+                exc, self.fail_next = self.fail_next, None
+                raise exc
             if cred in self.auth_fail:
                 raise skland_mod.SklandAuthError("测试：凭证失效")
             return copy.deepcopy(self.history[uid])
@@ -398,6 +402,22 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         assert metadata.display_name == "可露希尔的卫戍终端"
         checks.append("真实 PluginManager 读取 metadata.yaml：名称、作者、版本、显示名")
 
+        # 插件图标：AstrBot 加载时取插件根目录的 logo.png，面板经 /api/file/<token> 显示
+        from astrbot.dashboard.services.plugin_service import PluginService
+
+        logo = ROOT / "logo.png"
+        with PILImage.open(logo) as icon:
+            assert icon.format == "PNG" and icon.width == icon.height >= 256, (icon.format, icon.size)
+        metadata.logo_path = str(logo)
+
+        async def fake_token(path):
+            assert path == str(logo)
+            return "logo-token"
+
+        logo_url = await PluginService.resolve_plugin_logo_url(None, metadata, fake_token)
+        assert logo_url == "/api/file/logo-token"
+        checks.append("插件图标 logo.png 是正方形 PNG，AstrBot 面板能拿到它的地址")
+
         star_map[module].star_cls = plugin
         star_map[module].activated = True
         handlers = star_handlers_registry.get_handlers_by_module_name(module)
@@ -419,11 +439,15 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         _, sent = await run("/卫戍 帮助")
         assert len(sent) == 1 and sent[0][0] == f"qq_smoke:GroupMessage:{GROUP}"
         assert texts(sent[0][1]).startswith("可露希尔的卫戍终端（群内请先 @机器人）")
+        save_png(pngs(sent[0][1])[0], "0-help.png")
+        _, sent = await run("/卫戍 帮助 文字")
+        assert not pngs(sent[0][1]) and "/卫戍 排行" in texts(sent[0][1])
         _, sent = await run("卫戍 help")
         assert "可露希尔的卫戍终端" in texts(sent[0][1])
         _, sent = await run("/其他指令 卫戍")
         assert sent == []
-        checks.append("群里只有 @ 机器人才响应；不带 / 也能用；英文别名 help 可用；别的指令不误触发")
+        checks.append("帮助发成官方风格的帮助卡（帮助 文字 发纯文字）；群里只有 @ 机器人才响应；不带 / 也能用；"
+                      "英文别名 help 可用；别的指令不误触发")
 
         _, sent = await run("/卫戍 查询")
         assert texts(sent[0][1]) == service_mod.UNBOUND
@@ -490,6 +514,15 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         checks.append("干员图鉴出图")
         _, sent = await run("/卫戍 对局 99")
         assert texts(sent[0][1]) == "只有 12 局战绩。"
+
+        _, sent = await run("/卫戍 校准")
+        report = texts(sent[0][1])
+        assert report.startswith("卫戍校准数据（本赛季 12 局") and "击杀：最小 300" in report, report
+        plugin.store.expire_fetch("100000001")
+        fake.fail_next = httpx.ConnectTimeout("测试：超时")
+        _, sent = await run("/卫戍 查询")
+        assert texts(sent[0][1]) == service_mod.TIMEOUT
+        checks.append("/卫戍 校准 给出真实数据分布；森空岛超时提示「响应超时」而不是笼统的失败")
 
         _, sent = await run("/卫戍 状态")
         status = texts(sent[0][1])

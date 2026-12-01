@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from . import analysis, emote
 from .renderer import (
@@ -23,6 +23,7 @@ from .renderer import (
     TEAL,
     TERMINAL,
     TEXT,
+    Draw,
     WeishuRenderer,
     _circle,
     _png,
@@ -80,7 +81,7 @@ class WeishuCards(WeishuRenderer):
 
     def _canvas(self, width, height):
         img = Image.new("RGB", (width, height), BG)
-        return img, ImageDraw.Draw(img)
+        return img, Draw(img)
 
     # ---------- 群排行榜 ----------
     def render_rank_card(self, entries, sort_label: str, note: str = "") -> bytes:
@@ -317,6 +318,37 @@ class WeishuCards(WeishuRenderer):
             change_color = GREEN if row.trophy_change > 0 else RED if row.trophy_change < 0 else DIM
             draw.text((880, ry + 17), signed(row.trophy_change), font=font(17, True), fill=change_color)
             draw.text((1020, ry + 17), str(row.kills), font=font(17), fill=TEXT)
+        self._footer(draw, img, height - 62)
+        return _png(img)
+
+    # ---------- 帮助 ----------
+    def render_help_card(self, sections) -> bytes:
+        """sections: [(分组名, [(指令, 说明), ...]), ...]"""
+        width, row_h = 1200, 52
+        height = 172 + 24 + sum(44 + len(rows) * row_h + 12 + 22 for _, rows in sections) + 70 + 80
+        img, draw = self._canvas(width, height)
+        self._header(
+            img, draw, "指令一览 · 群里先 @机器人，开头的 / 可以省略", "可露希尔的卫戍终端", GOLD_HI,
+            mood="noproblem", quip="有什么想看的，跟我说就行",
+        )
+        y = 172 + 24
+        for title, rows in sections:
+            self._section(draw, y, title)
+            y += 44
+            draw.rounded_rectangle((40, y, width - 40, y + len(rows) * row_h + 12), 12, fill=PANEL, outline=BORDER)
+            for i, (command, desc) in enumerate(rows):
+                ry = y + 6 + i * row_h
+                if i:
+                    draw.line((60, ry, width - 60, ry), fill=DIVIDER)
+                draw.text((64, ry + 14), cut(draw, command, font(18, True), 470), font=font(18, True), fill=TERMINAL)
+                draw.text((560, ry + 15), cut(draw, desc, font(17), width - 620), font=font(17), fill=TEXT)
+            y += len(rows) * row_h + 12 + 22
+        draw.rounded_rectangle((40, y, width - 40, y + 50), 12, fill=PANEL2, outline=BORDER_HI)
+        draw.text(
+            (64, y + 14),
+            "QQ 临时会话只能用 绑定、解绑、帮助；排行、对比、周报只统计在本群用过 /卫戍 的博士",
+            font=font(15), fill=DIM,
+        )
         self._footer(draw, img, height - 62)
         return _png(img)
 

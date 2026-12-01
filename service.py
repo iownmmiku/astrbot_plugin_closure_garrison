@@ -22,22 +22,35 @@ from .skland import SklandAuthError, SklandClient, SklandError, qr_finish, qr_po
 from .store import Binding, Chat, WeishuStore, end_time, record_key
 
 log = logging.getLogger(__name__)
-HELP = (
-    "可露希尔的卫戍终端（群内请先 @机器人）\n"
-    "/卫戍 绑定 · 在当前会话获取森空岛登录二维码\n"
-    "/卫戍 查询 · 本赛季统计（走势、日历、成就）\n"
-    "/卫戍 战绩 [场数] · 最近战绩，默认 10 场\n"
-    "/卫戍 对局 [序号] · 单局详情，1 为最近一局\n"
-    "/卫戍 干员 · 干员图鉴和本命干员\n"
-    "/卫戍 排行 [奖杯/最高/胜率/场次/击杀/本周] · 本群排行榜\n"
-    "/卫戍 对比 @群友 · 两人数据对比\n"
-    "/卫戍 周报 [上周] · 本群周报；周报 开/关 · 每周一自动发\n"
-    "/卫戍 推送 开/关 · 在当前会话订阅新战报\n"
-    "/卫戍 状态 · 查看绑定和播报状态\n/卫戍 解绑 · 解除绑定或取消扫码"
+HELP_TITLE = "可露希尔的卫戍终端（群内请先 @机器人）"
+HELP_SECTIONS = (
+    ("个人", (
+        ("/卫戍 绑定", "在当前会话获取森空岛登录二维码"),
+        ("/卫戍 查询", "本赛季统计：奖杯走势、对局日历、成就"),
+        ("/卫戍 战绩 [场数]", "最近战绩，默认 10 场"),
+        ("/卫戍 对局 [序号]", "单局详情和高光，1 为最近一局"),
+        ("/卫戍 干员", "干员图鉴和本命干员"),
+        ("/卫戍 状态", "绑定和播报状态"),
+        ("/卫戍 解绑", "解除绑定（连本地存档一起删）或取消扫码"),
+    )),
+    ("群里", (
+        ("/卫戍 排行 [奖杯/最高/胜率/场次/击杀/本周]", "本群排行榜"),
+        ("/卫戍 对比 @群友", "两人数据对比，也可以写昵称"),
+        ("/卫戍 周报 [上周]", "本群周报"),
+        ("/卫戍 周报 开/关", "每周一自动发上周周报"),
+    )),
+    ("播报", (
+        ("/卫戍 推送 开/关", "在当前会话订阅新对局播报，带高光和可露希尔点评"),
+        ("/卫戍 帮助 文字", "纯文字版帮助"),
+    )),
 )
+HELP = HELP_TITLE + "\n" + "\n".join(f"{cmd} · {desc}" for _, rows in HELP_SECTIONS for cmd, desc in rows)
 UNBOUND = "尚未绑定，请发送 /卫戍 绑定。"
 EXPIRED = "森空岛凭证已失效，请先 /卫戍 解绑，再 /卫戍 绑定。"
 GROUP_ONLY = "这个指令只能在群里用。"
+TIMEOUT = "森空岛响应超时，请稍后再试。"
+OFFLINE = "连不上森空岛，请检查网络或插件设置里的代理后再试。"
+INTERNAL = "插件内部出错了，请管理员查看 AstrBot 日志。"
 ALIASES = {
     "help": "帮助",
     "bind": "绑定",
@@ -57,6 +70,7 @@ ALIASES = {
     "vs": "对比",
     "pk": "对比",
     "weekly": "周报",
+    "calibrate": "校准",
     "查战绩": "查",
     "看战绩": "查",
     "看统计": "查统计",
@@ -77,6 +91,8 @@ Send = Callable[[Chat, str, bytes | None], Awaitable[None]]
 Commenter = Callable[[str | None, str, str], Awaitable[str | None]]
 BOSS_NAMES = _boss_names()
 QUERY_REUSE_SECONDS = 30  # 连着发几条查询指令时复用刚拉到的战绩
+KEEP_SEASONS = 2  # 本地存档保留最近几个赛季
+COMMENT_HIGHLIGHT_ONLY = "只点评有高光的对局"
 GROUP_CONCURRENCY = 3  # 群指令同时拉几个人的战绩
 
 
@@ -113,6 +129,7 @@ class WeishuService:
         self._resource_cache: tuple[float, dict] | None = None
         self._resource_lock = asyncio.Lock()
         self._locks: dict[str, asyncio.Lock] = {}
+        self._comment_budget: dict[tuple[str, str], int] = {}
 
     def start(self):
         if self.poller is None:
@@ -137,19 +154,34 @@ class WeishuService:
         command = ALIASES.get(command, command)
         try:
             reply, image = await self._command(chat, command, parts[1:], mentions)
-        except SklandAuthError:
-            reply, image = EXPIRED, None
         except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
-            log.warning("卫戍指令处理失败 (%s)", type(exc).__name__)
-            reply, image = "卫戍请求失败，请稍后重试。", None
+            reply, image = self._error_text(exc), None
         if (reply or image) and self.allowed(chat):
             await self.send(chat, reply, image)
+
+    @staticmethod
+    def _error_text(exc: Exception) -> str:
+        """把异常翻成用户看得懂的一句话；意料之外的错误带堆栈写进日志。"""
+        if isinstance(exc, SklandAuthError):
+            return EXPIRED
+        if isinstance(exc, httpx.TimeoutException):
+            return TIMEOUT
+        if isinstance(exc, httpx.TransportError):
+            return OFFLINE
+        if isinstance(exc, httpx.HTTPStatusError):
+            return f"森空岛暂时不可用（HTTP {exc.response.status_code}），请稍后再试。"
+        if isinstance(exc, SklandError):
+            return f"森空岛返回错误：{exc}。请稍后再试。"
+        log.warning("卫戍指令处理失败 (%s)", type(exc).__name__, exc_info=exc)
+        return INTERNAL
 
     async def _command(self, chat: Chat, command: str, args: list[str], mentions=()):
         if chat.temporary_group and command not in {"帮助", "绑定", "解绑"}:
             return "临时私聊支持绑定、解绑和帮助。请在群内 @机器人 查询战绩或设置推送。", None
         if command == "帮助":
-            return HELP, None
+            if args and args[0] in {"文字", "text"}:
+                return HELP, None
+            return await self._help_card()
         if command in {"查", "查统计", "用户"}:
             if chat.group_id or chat.user_id not in self.settings.weishu_admin_ids:
                 return "仅限授权管理员在私聊中使用。", None
@@ -179,7 +211,7 @@ class WeishuService:
                 self.client.drop_token(binding.cred)
                 return "已解绑卫戍协议账号，本地存档也已删除。", None
             return ("已取消本次扫码绑定。" if pending else UNBOUND), None
-        if command not in {"查询", "战绩", "对局", "状态", "推送", "干员", "对比"}:
+        if command not in {"查询", "战绩", "对局", "状态", "推送", "干员", "对比", "校准"}:
             return HELP, None
         if binding is None:
             return UNBOUND, None
@@ -204,6 +236,9 @@ class WeishuService:
             if chat.group_id is None:
                 return GROUP_ONLY, None
             return await self._compare(chat, binding, args, mentions)
+        if command == "校准":
+            _, _, records, _ = await self._records(binding, QUERY_REUSE_SECONDS)
+            return analysis.calibration(records, BOSS_NAMES), None
         return await self._query(binding, command, arg, chat=chat)
 
     async def _login(self, chat: Chat):
@@ -331,12 +366,22 @@ class WeishuService:
                 return resource, season, self.store.archived(b.uid, season), False
             fetched = await self.client.get_garrison_history(b.cred, b.uid, season)
             self.store.archive(b.uid, season, fetched, int(time.time()))
+            self.store.prune_seasons(b.uid, KEEP_SEASONS)
             return resource, season, self.store.archived(b.uid, season), True
 
     async def _history(self, b: Binding):
         """强制拉一次森空岛战绩并存档（轮询用）。"""
         resource, season, records, _ = await self._records(b)
         return resource, season, records
+
+    async def _help_card(self):
+        resource = self._resource_cache[1] if self._resource_cache else {}
+        try:
+            image = await asyncio.to_thread(self._render, "帮助", resource, HELP_SECTIONS)
+        except Exception as exc:  # noqa: BLE001 - 帮助卡画不出来就发文字
+            log.warning("卫戍帮助卡渲染失败 (%s)", type(exc).__name__)
+            return HELP, None
+        return HELP_TITLE + "\n看不到图片时发送 /卫戍 帮助 文字。", image
 
     async def _prefetch(self, urls) -> None:
         """渲染前并发下载缺的素材；失败只记日志，渲染时会逐张兜底或画占位。"""
@@ -370,6 +415,7 @@ class WeishuService:
                 "排行": cards.render_rank_card,
                 "对比": cards.render_compare_card,
                 "周报": cards.render_weekly_card,
+                "帮助": cards.render_help_card,
             }
             return methods[kind](*args, **kwargs)
 
@@ -415,6 +461,14 @@ class WeishuService:
         cached = self.store.comment(uid, key)
         if cached:
             return cached
+        if self.settings.ai_comment_scope == COMMENT_HIGHLIGHT_ONLY and not marks:
+            return ""
+        limit = self.settings.ai_comment_daily_limit
+        budget_key = (umo or "", datetime.now(GAME_TIMEZONE).strftime("%Y-%m-%d"))
+        if limit and self._comment_budget.get(budget_key, 0) >= limit:
+            return ""
+        self._comment_budget = {k: v for k, v in self._comment_budget.items() if k[1] == budget_key[1]}
+        self._comment_budget[budget_key] = self._comment_budget.get(budget_key, 0) + 1
         prompt = "博士刚打完的这局卫戍协议：\n" + self._describe(record, resource, season, marks)
         try:
             text = await asyncio.wait_for(self.commenter(umo, COMMENT_SYSTEM, prompt), 15)
@@ -683,10 +737,22 @@ class WeishuService:
             and self.allowed(b.destination)
         )
 
+    def _poll_due(self, b: Binding, now: float) -> bool:
+        """越久没打的人越少去拉；最近在打的人每轮都拉。"""
+        base = self.settings.weishu_poll_seconds
+        season = ((self._resource_cache[1].get("versionInfo") or {}).get("seasonId") if self._resource_cache else "")
+        season = season or b.season
+        if not season:
+            return True
+        interval = analysis.poll_interval(now, self.store.latest_end(b.uid, season), b.since, base)
+        last = self.store.last_fetch(b.uid, season)
+        return interval <= base or not last or now - last >= interval - 30
+
     async def poll_once(self):
         groups = defaultdict(list)
+        now = time.time()
         for b in self.store.subscriptions():
-            if not self.allowed(b.destination):
+            if not self.allowed(b.destination) or not self._poll_due(b, now):
                 continue
             try:
                 resource, season, records = await self._history(b)

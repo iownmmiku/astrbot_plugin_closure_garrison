@@ -45,6 +45,29 @@ TERMINAL = (120, 232, 196)  # 表情的荧光青
 
 
 
+# 随包字体是只含 GB2312 常用字、假名和符号的子集；charset.txt 列出它有的字。
+# 遇到子集里没有的字（生僻字昵称、装备名），整段文字改用系统里的完整中文字体画。
+CHARSET_PATH = FONT_PATH.with_name("charset.txt")
+FALLBACK_FONTS = (
+    ("C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyhbd.ttc"),
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+    ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc"),
+    ("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc"),
+    ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
+    ("/usr/share/fonts/wqy-microhei/wqy-microhei.ttc", "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc"),
+    ("/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/PingFang.ttc"),
+)
+_FONT_META: dict[int, tuple[int, bool]] = {}
+
+
+@lru_cache(maxsize=1)
+def supported_chars() -> frozenset[str]:
+    try:
+        return frozenset(CHARSET_PATH.read_text(encoding="utf-8")) | {" ", "\n"}
+    except OSError:
+        return frozenset()  # 没有清单就当完整字体用，不做回退
+
+
 @lru_cache(maxsize=64)
 def font(size, bold=False):
     try:
@@ -52,7 +75,41 @@ def font(size, bold=False):
     except OSError as exc:
         raise OSError("无法加载卫戍中文字体，请检查安装包中的 fonts/NotoSansSC.ttf") from exc
     face.set_variation_by_axes([700 if bold else 400])
+    _FONT_META[id(face)] = (size, bold)
     return face
+
+
+@lru_cache(maxsize=64)
+def fallback_font(size, bold=False):
+    for regular, heavy in FALLBACK_FONTS:
+        path = heavy if bold else regular
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    return None
+
+
+def pick_font(face, text):
+    """text 里有子集没有的字时，换成同字号的系统字体；找不到系统字体就照旧（会显示方框）。"""
+    chars = supported_chars()
+    meta = _FONT_META.get(id(face))
+    if not chars or meta is None or not text or set(str(text)) <= chars:
+        return face
+    return fallback_font(*meta) or face
+
+
+class Draw(ImageDraw.ImageDraw):
+    """量字和写字前先挑字体，缺字的文字自动换成系统字体。"""
+
+    def text(self, xy, text, fill=None, font=None, *args, **kwargs):
+        return super().text(xy, text, fill, pick_font(font, text) if font else font, *args, **kwargs)
+
+    def textbbox(self, xy, text, font=None, *args, **kwargs):
+        return super().textbbox(xy, text, pick_font(font, text) if font else font, *args, **kwargs)
+
+    def textlength(self, text, font=None, *args, **kwargs):
+        return super().textlength(text, pick_font(font, text) if font else font, *args, **kwargs)
 
 
 def text_w(draw, text, f):
@@ -440,7 +497,7 @@ class WeishuRenderer:
             draw.ellipse((61, y + 14, 117, y + 70), outline=GOLD, width=2)
         else:
             av = Image.new("RGBA", (54, 54), (0, 0, 0, 0))
-            d = ImageDraw.Draw(av)
+            d = Draw(av)
             d.ellipse((0, 0, 54, 54), fill=PANEL2, outline=GOLD, width=2)
             d.text((16, 8), (player.get("nickname") or "博")[:1], font=font(24, True), fill=GOLD_HI)
             img.paste(av, (62, y + 15), av)
@@ -519,7 +576,7 @@ class WeishuRenderer:
         height = 172 + 104 + 176 + 132 + trend_h + calendar_h + ach_h
         height += band_h + 22 + bond_h + 22 + table_h + 70
         img = Image.new("RGB", (width, height), BG)
-        draw = ImageDraw.Draw(img)
+        draw = Draw(img)
         mood = emote.for_rate(info["win_rate"], total)
         self._header(
             img, draw, f"STRONGHOLD PROTOCOL · {self.season_label()}",
@@ -798,7 +855,7 @@ class WeishuRenderer:
         equipment_width = 86
         icon_size = 58
         equipment_label_top = icon_size + 3
-        measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        measure = Draw(Image.new("RGB", (1, 1)))
         equipment_layouts = []
         for member in members:
             tiles = []
@@ -841,7 +898,7 @@ class WeishuRenderer:
             height += 44 + 28 * min(len(events), 8)
         height += 80
         img = Image.new("RGB", (width, height), BG)
-        draw = ImageDraw.Draw(img)
+        draw = Draw(img)
         record_broken = any(("新" in h or "首" in h or "突破" in h) for h in highlights)
         mood = emote.for_match(ok, losing_streak, delta, record_broken)
         self._header(
@@ -1005,7 +1062,7 @@ class WeishuRenderer:
         records = [record for _, record in players_records]
         width = 1400
         meta_h = 96
-        measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        measure = Draw(Image.new("RGB", (1, 1)))
         bond_layouts = [self._bond_layout(measure, record, width - 128) for record in records]
         panel_heights = [max(330, 302 + height) for _, height, _ in bond_layouts]
         first_rec = records[0]
@@ -1017,7 +1074,7 @@ class WeishuRenderer:
         boss_strip_h = 40 if killed_names else 0
         height = 172 + 18 + meta_h + boss_strip_h + sum(panel_heights) + 76
         img = Image.new("RGB", (width, height), BG)
-        draw = ImageDraw.Draw(img)
+        draw = Draw(img)
         ok_all = all(self.is_success(r) for r in records)
         ok_any = any(self.is_success(r) for r in records)
         badge = "组队成功" if ok_all else ("组队中断" if not ok_any else "部分成功")
@@ -1155,7 +1212,7 @@ class WeishuRenderer:
         width = 1200
         height = 172 + 100 + 76 + 40 + (len(rows) + 1) * 54 + 70
         img = Image.new("RGB", (width, height), BG)
-        draw = ImageDraw.Draw(img)
+        draw = Draw(img)
         mood = emote.for_rate(passed / len(rows) if rows else 0, len(rows))
         self._header(
             img,

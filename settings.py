@@ -12,6 +12,8 @@ class AppSettings:
     show_emote: bool = True
     ai_comment: bool = True
     ai_comment_provider: str = ""
+    ai_comment_scope: str = "全部对局"
+    ai_comment_daily_limit: int = 30
     weekly_hour: int = 10
 
     @classmethod
@@ -28,6 +30,10 @@ class AppSettings:
             hour = int(config.get("weekly_hour", 10))
         except (TypeError, ValueError):
             hour = 10
+        try:
+            daily = max(0, int(config.get("ai_comment_daily_limit", 30)))
+        except (TypeError, ValueError):
+            daily = 30
         return cls(
             weishu_proxy_url=str(config.get("proxy") or "").strip(),
             weishu_poll_seconds=max(120, int(config.get("poll_interval_seconds") or 300)),
@@ -38,5 +44,7 @@ class AppSettings:
             show_emote=bool(config.get("show_emote", True)),
             ai_comment=bool(config.get("ai_comment", True)),
             ai_comment_provider=str(config.get("ai_comment_provider") or "").strip(),
+            ai_comment_scope=str(config.get("ai_comment_scope") or "全部对局"),
+            ai_comment_daily_limit=daily,
             weekly_hour=min(23, max(0, hour)),
         )
