@@ -1,0 +1,20 @@
+name: astrbot_plugin_closure_garrison
+display_name: 可露希尔的卫戍终端
+short_desc: 扫码绑定森空岛，出图看卫戍协议战绩；群排行、对比、周报、干员图鉴，可露希尔陪你复盘
+desc: >-
+  在 QQ 群或私聊里扫码绑定森空岛账号，查看明日方舟「卫戍协议」赛季统计（奖杯走势、对局日历、成就）、
+  战绩列表、单局详情（高光、阵容装备、盟约档位）和干员图鉴；群里有排行榜、两人对比和周报。
+  新对局播报会带上连胜、奖杯新高、首次通关等高光，同局多人合并为组队战报。
+  卡片是卫戍协议官方风格，页眉有可露希尔和卫戍专用表情，还能用 AstrBot 的模型写一句点评；
+  机器人也能在平常聊天里回答「我最近卫戍打得怎么样」。
+version: 0.1.0
+author: iownmmiku
+repo: https://github.com/iownmmiku/astrbot_plugin_closure_garrison
+astrbot_version: ">=4.10.0"
+support_platforms:
+  - aiocqhttp
+tags:
+  - 明日方舟
+  - 卫戍协议
+  - 森空岛
+  - 战绩查询

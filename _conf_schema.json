@@ -1,0 +1,59 @@
+{
+  "proxy": {
+    "type": "string",
+    "default": "",
+    "description": "森空岛请求和图片下载代理"
+  },
+  "poll_interval_seconds": {
+    "type": "int",
+    "default": 300,
+    "description": "新对局轮询间隔（秒）",
+    "hint": "最低 120 秒"
+  },
+  "max_push_per_round": {
+    "type": "int",
+    "default": 3,
+    "description": "每轮最多播报几局"
+  },
+  "push_enabled_default": {
+    "type": "bool",
+    "default": false,
+    "description": "好友私聊绑定后默认开启本人私聊播报"
+  },
+  "qr_timeout_seconds": {
+    "type": "int",
+    "default": 100,
+    "description": "扫码等待时间（秒）"
+  },
+  "admin_ids": {
+    "type": "string",
+    "default": "",
+    "description": "允许在私聊查询绑定玩家的 QQ 号",
+    "hint": "多个号码用逗号分隔"
+  },
+  "show_emote": {
+    "type": "bool",
+    "default": true,
+    "description": "卡片页眉显示可露希尔和卫戍专用表情",
+    "hint": "关掉后页眉右侧只显示结果徽章"
+  },
+  "ai_comment": {
+    "type": "bool",
+    "default": true,
+    "description": "单局卡和播报附一句可露希尔点评",
+    "hint": "用 AstrBot 的聊天模型写；失败或关闭时用固定台词"
+  },
+  "ai_comment_provider": {
+    "type": "string",
+    "default": "",
+    "description": "写点评用的模型",
+    "hint": "留空用当前会话正在用的聊天模型",
+    "_special": "select_provider"
+  },
+  "weekly_hour": {
+    "type": "int",
+    "default": 10,
+    "description": "群周报每周一几点后发送（0-23，北京时间）",
+    "hint": "群里发送 /卫戍 周报 开 才会自动发"
+  }
+}
