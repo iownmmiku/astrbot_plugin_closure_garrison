@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import re
 import time
 from collections import defaultdict
@@ -12,6 +11,7 @@ from io import BytesIO
 
 import httpx
 import qrcode
+from astrbot.api import logger
 
 from . import analysis, assets
 from .analysis import GAME_TIMEZONE
@@ -21,7 +21,6 @@ from .settings import AppSettings
 from .skland import SklandAuthError, SklandClient, SklandError, qr_finish, qr_poll, qr_start
 from .store import Binding, Chat, WeishuStore, end_time, record_key
 
-log = logging.getLogger(__name__)
 HELP_TITLE = "可露希尔的卫戍终端（群内请先 @机器人）"
 HELP_SECTIONS = (
     ("个人", (
@@ -172,7 +171,7 @@ class WeishuService:
             return f"森空岛暂时不可用（HTTP {exc.response.status_code}），请稍后再试。"
         if isinstance(exc, SklandError):
             return f"森空岛返回错误：{exc}。请稍后再试。"
-        log.warning("卫戍指令处理失败 (%s)", type(exc).__name__, exc_info=exc)
+        logger.warning("卫戍指令处理失败 (%s)", type(exc).__name__, exc_info=exc)
         return INTERNAL
 
     async def _command(self, chat: Chat, command: str, args: list[str], mentions=()):
@@ -295,12 +294,12 @@ class WeishuService:
             except TimeoutError:
                 result = "二维码已过期，请重新发送 /卫戍 绑定。"
             except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
-                log.warning("卫戍扫码绑定失败 (%s)", type(exc).__name__)
+                logger.warning("卫戍扫码绑定失败 (%s)", type(exc).__name__)
                 result = "绑定失败，请确认森空岛账号已关联明日方舟角色，再发送 /卫戍 绑定。"
             if self.allowed(chat):
                 await self.send(chat, result, None)
         except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
-            log.warning("卫戍绑定结果发送失败 (%s)", type(exc).__name__)
+            logger.warning("卫戍绑定结果发送失败 (%s)", type(exc).__name__)
         finally:
             if self.pending.get(chat.owner) is asyncio.current_task():
                 self.pending.pop(chat.owner, None)
@@ -379,7 +378,7 @@ class WeishuService:
         try:
             image = await asyncio.to_thread(self._render, "帮助", resource, HELP_SECTIONS)
         except Exception as exc:  # noqa: BLE001 - 帮助卡画不出来就发文字
-            log.warning("卫戍帮助卡渲染失败 (%s)", type(exc).__name__)
+            logger.warning("卫戍帮助卡渲染失败 (%s)", type(exc).__name__)
             return HELP, None
         return HELP_TITLE + "\n看不到图片时发送 /卫戍 帮助 文字。", image
 
@@ -388,7 +387,7 @@ class WeishuService:
         try:
             await assets.prefetch(self.store.path.parent / "assets", urls, self.proxy)
         except Exception as exc:  # noqa: BLE001
-            log.info("卫戍素材预取失败 (%s)", type(exc).__name__)
+            logger.info("卫戍素材预取失败 (%s)", type(exc).__name__)
 
     async def _player(self, b: Binding) -> dict:
         player = {"uid": b.uid, "nickname": b.nickname, "channel": b.channel}
@@ -473,7 +472,7 @@ class WeishuService:
         try:
             text = await asyncio.wait_for(self.commenter(umo, COMMENT_SYSTEM, prompt), 15)
         except Exception as exc:  # noqa: BLE001 - 点评失败就用固定台词
-            log.info("卫戍点评生成失败 (%s)", type(exc).__name__)
+            logger.info("卫戍点评生成失败 (%s)", type(exc).__name__)
             return ""
         text = re.sub(r"\s+", "", str(text or "")).strip("“”\"'「」『』")[:40]
         if text:
@@ -662,7 +661,7 @@ class WeishuService:
                     await self.send(chat, "卫戍协议 · 上周群周报", image)
                 self.store.mark_weekly(bot_id, group_id, week_id)
             except Exception as exc:  # noqa: BLE001 - 一个群失败不影响别的群
-                log.warning("卫戍周报发送失败 (%s)", type(exc).__name__)
+                logger.warning("卫戍周报发送失败 (%s)", type(exc).__name__)
 
     # ---------- 给 AstrBot 模型用的战绩摘要 ----------
     async def tool_summary(self, chat: Chat, who: str = "") -> str:
@@ -721,11 +720,11 @@ class WeishuService:
             try:
                 await self.poll_once()
             except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
-                log.warning("卫戍轮询失败 (%s)", type(exc).__name__)
+                logger.warning("卫戍轮询失败 (%s)", type(exc).__name__)
             try:
                 await self.weekly_once()
             except Exception as exc:  # noqa: BLE001
-                log.warning("卫戍周报检查失败 (%s)", type(exc).__name__)
+                logger.warning("卫戍周报检查失败 (%s)", type(exc).__name__)
             await asyncio.sleep(self.settings.weishu_poll_seconds)
 
     def _current(self, b: Binding) -> bool:
@@ -793,7 +792,7 @@ class WeishuService:
                     if b.friend:
                         await self.send(Chat(b.bot_id, b.user_id), EXPIRED, None)
             except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
-                log.warning("卫戍战绩拉取失败 (%s)", type(exc).__name__)
+                logger.warning("卫戍战绩拉取失败 (%s)", type(exc).__name__)
             await asyncio.sleep(1.2)
 
         sent = 0
@@ -839,7 +838,7 @@ class WeishuService:
                 await self.send(b.destination, label, image)
                 self.store.record_delivery(key, members, int(time.time()))
             except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
-                log.warning("卫戍播报失败 (%s)", type(exc).__name__)
+                logger.warning("卫戍播报失败 (%s)", type(exc).__name__)
                 continue
             sent += 1
             if sent >= self.settings.weishu_max_push:

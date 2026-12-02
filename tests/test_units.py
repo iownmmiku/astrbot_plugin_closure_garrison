@@ -15,11 +15,31 @@ import tempfile
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent))
 PKG = ROOT.name
+
+
+class StubLogger:
+    """插件只从 astrbot.api 拿 logger。单元测试不加载 AstrBot（加载会建数据目录），用它代替，只记下调用。"""
+
+    def __init__(self):
+        self.records: list[tuple[str, str, dict]] = []
+
+    def __getattr__(self, level):
+        def record(message, *args, **kwargs):
+            self.records.append((level, message % args if args else message, kwargs))
+
+        return record
+
+
+STUB_LOGGER = StubLogger()
+_astrbot, _api = ModuleType("astrbot"), ModuleType("astrbot.api")
+_api.logger = STUB_LOGGER
+_astrbot.api = _api
+sys.modules["astrbot"], sys.modules["astrbot.api"] = _astrbot, _api
 
 analysis = importlib.import_module(f"{PKG}.analysis")
 store_mod = importlib.import_module(f"{PKG}.store")
@@ -268,7 +288,11 @@ def test_error_messages_are_specific():
     status = httpx.HTTPStatusError("s", request=request, response=httpx.Response(502, request=request))
     assert "HTTP 502" in text(status)
     assert "维护中" in text(skland.SklandError("森空岛接口失败: 维护中 (code=1)"))
+    before = len(STUB_LOGGER.records)
     assert text(ZeroDivisionError()) == service_mod.INTERNAL
+    level, message, extra = STUB_LOGGER.records[-1]
+    assert len(STUB_LOGGER.records) == before + 1 and level == "warning", "内部错误要经 astrbot.api.logger 记下"
+    assert "ZeroDivisionError" in message and isinstance(extra.get("exc_info"), ZeroDivisionError)
 
 
 # ---------- 字体子集与缺字回退 ----------
