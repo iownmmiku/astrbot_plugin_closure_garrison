@@ -366,7 +366,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     # ---------- 组装 ----------
     await db_helper.initialize()
     config = copy.deepcopy(dict(astrbot_config))
-    config["wake_prefix"] = ["/"]
+    config["wake_prefix"] = ["/", "+"]
     config["disable_metrics"] = True
     pipeline = PipelineContext(config, SimpleNamespace(context=fake_context), "offline-smoke", db_helper=db_helper)
     waking, dispatch = WakingCheckStage(), StarRequestSubStage()
@@ -398,7 +398,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     try:
         metadata = PluginManager._load_plugin_metadata(str(ROOT))
         assert metadata and metadata.name == NAME == main_mod.PLUGIN_NAME
-        assert metadata.author == "iownmmiku" and metadata.version == "0.1.1"
+        assert metadata.author == "iownmmiku" and metadata.version == "0.1.2"
         assert metadata.display_name == "可露希尔的卫戍终端"
         checks.append("真实 PluginManager 读取 metadata.yaml：名称、作者、版本、显示名")
 
@@ -433,20 +433,24 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         await plugin.initialize()
         assert plugin.service.poller is not None
 
-        # ---- 群里没 @ 不响应，@ 了才响应 ----
-        event, sent = await run("/卫戍 帮助", at=False)
+        # ---- 群里唤醒词开头或 @ 机器人才响应；两样都没有不响应 ----
+        _, sent = await run("卫戍 帮助", at=False)
         assert sent == []
-        _, sent = await run("/卫戍 帮助")
+        _, sent = await run("/卫戍 帮助", at=False)
         assert len(sent) == 1 and sent[0][0] == f"qq_smoke:GroupMessage:{GROUP}"
-        assert texts(sent[0][1]).startswith("可露希尔的卫戍终端（群内请先 @机器人）")
+        assert texts(sent[0][1]).startswith("可露希尔的卫戍终端（群里用唤醒词开头或 @机器人）")
         save_png(pngs(sent[0][1])[0], "0-help.png")
+        _, sent = await run("+卫戍 帮助 文字", at=False)
+        assert len(sent) == 1 and "/卫戍 排行" in texts(sent[0][1])
+        _, sent = await run("/卫戍 帮助")
+        assert len(sent) == 1 and pngs(sent[0][1])
         _, sent = await run("/卫戍 帮助 文字")
         assert not pngs(sent[0][1]) and "/卫戍 排行" in texts(sent[0][1])
         _, sent = await run("卫戍 help")
         assert "可露希尔的卫戍终端" in texts(sent[0][1])
         _, sent = await run("/其他指令 卫戍")
         assert sent == []
-        checks.append("帮助发成官方风格的帮助卡（帮助 文字 发纯文字）；群里只有 @ 机器人才响应；不带 / 也能用；"
+        checks.append("帮助发成官方风格的帮助卡（帮助 文字 发纯文字）；群里用唤醒词（/ 或自定义的 +）开头不用 @，@ 机器人时不带 / 也能用，两样都没有不响应；"
                       "英文别名 help 可用；别的指令不误触发")
 
         _, sent = await run("/卫戍 查询")
@@ -720,7 +724,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         assert pngs(sent[0][1])
         _, sent = await run("/卫戍 诊断", sender=ADMIN, group=False)
         report = texts(sent[0][1])
-        assert report.startswith("可露希尔的卫戍终端 0.1.1 · 诊断") and "绑定 2 人" in report, report
+        assert report.startswith("可露希尔的卫戍终端 0.1.2 · 诊断") and "绑定 2 人" in report, report
         assert "森空岛连通：正常" in report and "鲍勃#2002（QQ 20002）" in report and "出错：森空岛凭证已失效" in report, report
         assert "cred-" not in report, "诊断里不能出现凭证"
         checks.append("插件管理员私聊 /卫戍 诊断：数量、缓存、连通性、每个账号最近的错误（凭证失效），不含凭证")

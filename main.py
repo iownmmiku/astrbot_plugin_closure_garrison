@@ -45,10 +45,9 @@ def _chat(event: AstrMessageEvent) -> Chat | None:
     if user_id == bot_id:
         return None
     if not event.is_private_chat():
-        if not event.get_group_id() or not any(
-            isinstance(part, At) and str(part.qq) == str(bot_id)
-            for part in event.get_messages() or ()
-        ):
+        # 能走到这里说明 AstrBot 已经认定这条消息是发给机器人的（唤醒词开头、@机器人或引用机器人），
+        # 不再额外要求 @：AstrBot 默认用唤醒词 / 唤醒，群里大多直接发 /卫戍 查询
+        if not event.get_group_id():
             return None
         return Chat(bot_id, user_id, group_id=qq_id(event.get_group_id()), role=_group_role(event))
     raw = getattr(event.message_obj, "raw_message", None)
@@ -78,7 +77,7 @@ def _tool_chat(event: AstrMessageEvent) -> Chat:
     return Chat(bot_id, user_id)
 
 
-@register(PLUGIN_NAME, "iownmmiku", "可露希尔的卫戍终端", "0.1.1")
+@register(PLUGIN_NAME, "iownmmiku", "可露希尔的卫戍终端", "0.1.2")
 class WeishuPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)

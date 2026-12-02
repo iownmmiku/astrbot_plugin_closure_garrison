@@ -331,7 +331,7 @@ class WeishuCards(WeishuRenderer):
         height = 172 + 24 + sum(44 + len(rows) * row_h + 12 + 22 for _, rows in sections) + 70 + 80
         img, draw = self._canvas(width, height)
         self._header(
-            img, draw, "指令一览 · 群里先 @机器人，开头的 / 可以省略", "可露希尔的卫戍终端", GOLD_HI,
+            img, draw, "指令一览 · 群里用唤醒词开头（如 /卫戍）或 @机器人", "可露希尔的卫戍终端", GOLD_HI,
             mood="noproblem", quip="有什么想看的，跟我说就行",
         )
         y = 172 + 24

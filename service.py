@@ -23,7 +23,7 @@ from .settings import AppSettings
 from .skland import SklandAuthError, SklandClient, SklandError, qr_finish, qr_poll, qr_start
 from .store import Binding, Chat, WeishuStore, end_time, record_key
 
-HELP_TITLE = "可露希尔的卫戍终端（群内请先 @机器人）"
+HELP_TITLE = "可露希尔的卫戍终端（群里用唤醒词开头或 @机器人）"
 HELP_SECTIONS = (
     ("个人", (
         ("/卫戍 绑定", "在当前会话获取森空岛登录二维码"),
@@ -242,7 +242,7 @@ class WeishuService:
 
     async def _command(self, chat: Chat, command: str, args: list[str], mentions=()):
         if chat.temporary_group and command not in {"帮助", "绑定", "解绑"}:
-            return "临时私聊支持绑定、解绑和帮助。请在群内 @机器人 查询战绩或设置推送。", None
+            return "临时私聊支持绑定、解绑和帮助。查询战绩或设置推送请回到群里。", None
         if command == "帮助":
             if args and args[0] in {"文字", "text"}:
                 return HELP, None
