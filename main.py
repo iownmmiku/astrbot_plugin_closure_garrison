@@ -62,7 +62,8 @@ def _chat(event: AstrMessageEvent) -> Chat | None:
         ):
             return None
         return Chat(bot_id, user_id, temporary_group=qq_id(sender.get("group_id")))
-    return Chat(bot_id, user_id)
+    # 好友私聊：AstrBot 管理员（面板里设的管理员 ID）不用再填插件的 admin_ids 也能用管理指令
+    return Chat(bot_id, user_id, role="admin" if event.is_admin() else "")
 
 
 def _tool_chat(event: AstrMessageEvent) -> Chat:
@@ -77,7 +78,7 @@ def _tool_chat(event: AstrMessageEvent) -> Chat:
     return Chat(bot_id, user_id)
 
 
-@register(PLUGIN_NAME, "iownmmiku", "可露希尔的卫戍终端", "0.1.2")
+@register(PLUGIN_NAME, "iownmmiku", "可露希尔的卫戍终端", "0.1.3")
 class WeishuPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -158,8 +159,11 @@ class WeishuPlugin(Star):
             return True
         return chat.temporary_group is None and bool(self.store.route(chat))
 
-    async def _send(self, chat: Chat, text: str, png: bytes | None):
+    async def _send(self, chat: Chat, text: str, png: bytes | None, mention: int | None = None):
         chain = MessageChain()
+        if mention and chat.group_id is not None:
+            chain.chain.append(At(qq=str(mention)))
+            text = " " + text if text else text
         if text:
             chain.message(text)
         if png:

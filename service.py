@@ -57,6 +57,7 @@ HELP_SECTIONS = (
 HELP = HELP_TITLE + "\n" + "\n".join(f"{cmd} · {desc}" for _, rows in HELP_SECTIONS for cmd, desc in rows)
 UNBOUND = "尚未绑定，请发送 /卫戍 绑定。"
 EXPIRED = "森空岛凭证已失效，请先 /卫戍 解绑，再 /卫戍 绑定。"
+EXPIRED_PUSH = "你的森空岛凭证已失效，新对局播报已暂停。请先 /卫戍 解绑，再 /卫戍 绑定，然后发 /卫戍 推送 开 恢复播报。"
 GROUP_ONLY = "这个指令只能在群里用。"
 TIMEOUT = "森空岛响应超时，请稍后再试。"
 OFFLINE = "连不上森空岛，请检查网络或插件设置里的代理后再试。"
@@ -119,7 +120,7 @@ COMMENT_SYSTEM = (
     "只写一句中文，15 到 30 个字；抓住这局最有意思的一点，不要复述全部数据；"
     "不要表情符号、引号和前缀。"
 )
-Send = Callable[[Chat, str, bytes | None], Awaitable[None]]
+Send = Callable[..., Awaitable[None]]  # (会话, 文字, 图片, mention=群里要 @ 的 QQ 号)
 Commenter = Callable[[str | None, str, str], Awaitable[str | None]]
 BOSS_NAMES = _boss_names()
 QUERY_REUSE_SECONDS = 30  # 连着发几条查询指令时复用刚拉到的战绩
@@ -184,6 +185,7 @@ class WeishuService:
         self._locks: dict[str, asyncio.Lock] = {}
         self._comment_budget: dict[tuple[str, str], int] = {}
         self._health: dict[str, tuple[int, str]] = {}  # uid -> (时间, 最近一次拉取出的错)，拉取成功就清掉
+        self._notices: list[tuple[Binding, Chat]] = []  # 待发的凭证失效提醒（免打扰时段先攒着）
 
     def start(self):
         if self.poller is None:
@@ -240,6 +242,10 @@ class WeishuService:
     def _is_group_admin(self, chat: Chat) -> bool:
         return chat.role in {"owner", "admin"} or chat.user_id in self.settings.weishu_admin_ids
 
+    def _is_plugin_admin(self, chat: Chat) -> bool:
+        """好友私聊里的管理指令：AstrBot 管理员或插件设置 admin_ids 里的人。"""
+        return chat.role == "admin" or chat.user_id in self.settings.weishu_admin_ids
+
     async def _command(self, chat: Chat, command: str, args: list[str], mentions=()):
         if chat.temporary_group and command not in {"帮助", "绑定", "解绑"}:
             return "临时私聊支持绑定、解绑和帮助。查询战绩或设置推送请回到群里。", None
@@ -248,7 +254,7 @@ class WeishuService:
                 return HELP, None
             return await self._help_card()
         if command in {"查", "查统计", "用户", "诊断"}:
-            if chat.group_id or chat.user_id not in self.settings.weishu_admin_ids:
+            if chat.group_id or chat.temporary_group or not self._is_plugin_admin(chat):
                 return "仅限授权管理员在私聊中使用。", None
             if command == "诊断":
                 return await self._diagnose(chat), None
@@ -943,6 +949,16 @@ class WeishuService:
                 lines.append(f"森空岛连通：失败 · {self._classify(exc) or type(exc).__name__}")
         else:
             lines.append("森空岛连通：还没有人绑定，没法测")
+        unknown = sorted({
+            boss
+            for b in users
+            if season or b.season
+            for boss in analysis.unknown_bosses(self.store.archived(b.uid, season or b.season), BOSS_NAMES)
+        })
+        lines.append(
+            f"boss_names.json 没收录的 Boss：{'、'.join(unknown)}（单局卡上显示为「未知 Boss」，新赛季需要补名字）"
+            if unknown else "Boss 名表：存档里的 Boss 都认识"
+        )
         if users:
             lines.append("各账号最近一次拉取：")
         for b in users[:30]:
@@ -1082,14 +1098,19 @@ class WeishuService:
                         replace(b, push=False, push_group=None, revision=time.time_ns())
                     )
                     if b.friend:
-                        await self.send(Chat(b.bot_id, b.user_id), EXPIRED, None)
+                        self._notices.append((b, Chat(b.bot_id, b.user_id)))
+                    elif b.push_group and not self._push_blocked(b):
+                        self._notices.append((b, b.destination))  # 群里订阅的在群里 @本人
             except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
                 logger.warning("卫戍战绩拉取失败 (%s)", type(exc).__name__)
             await asyncio.sleep(1.2)
 
         quiet = self.settings.quiet_hours
-        if not groups or (quiet and analysis.in_quiet(now, quiet)):
-            return  # 免打扰时段：照常拉取存档，先不播报；时段结束后合并成一条
+        if quiet and analysis.in_quiet(now, quiet):
+            return  # 免打扰时段：照常拉取存档，先不播报、不发提醒；时段结束后合并成一条
+        await self._send_notices()
+        if not groups:
+            return
         window = analysis.quiet_window(now, quiet) if quiet else None
         normal, digests = [], defaultdict(list)
         for key, candidates in sorted(groups.items(), key=lambda pair: end_time(pair[1][0][1])):
@@ -1114,6 +1135,19 @@ class WeishuService:
             sent += await self._deliver(key, items)
             if sent >= self.settings.weishu_max_push:
                 return
+
+    async def _send_notices(self):
+        """凭证失效提醒：好友私聊发给本人，在群里订阅播报的在那个群里 @本人。每次失效只提醒一次
+        （轮询发现失效时已经关掉了播报）；期间解绑或重新绑定过的不再提醒。"""
+        notices, self._notices = self._notices, []
+        for b, chat in notices:
+            current = self.store.get(Chat(b.bot_id, b.user_id))
+            if current is None or current.cred != b.cred:
+                continue
+            try:
+                await self.send(chat, EXPIRED_PUSH, None, mention=b.user_id if chat.group_id else None)
+            except Exception as exc:  # noqa: BLE001 - 发不出去就算了，不重试
+                logger.warning("卫戍凭证失效提醒发送失败 (%s)", type(exc).__name__)
 
     def _push_blocked(self, b: Binding) -> bool:
         """群管理在播报的群里关掉了「推送」。"""

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import importlib
 import inspect
 import sys
@@ -218,7 +219,7 @@ def make_service(store, **config):
     settings = settings_mod.AppSettings.from_config({"poll_interval_seconds": 300, **config})
     sent = []
 
-    async def send(chat, text, image):
+    async def send(chat, text, image, mention=None):
         sent.append((chat, text, image))
 
     service = service_mod.WeishuService(settings, store, send, lambda chat: True)
@@ -584,6 +585,84 @@ def test_new_cards_render_with_sparse_resource():
             c.render_weekly_card([], {}, {}, NOW - 86400, NOW, "今日", "群日报", "%m-%d %H:%M"),
         ):
             assert data[:4] == b"\x89PNG"
+
+
+def test_unknown_bosses_show_placeholder_and_are_listed():
+    names = {"boss_1": {"name": "已知 Boss", "hidden": False}}
+    assert analysis.boss_name(names, {"bossId": "boss_99"}) == ("未知 Boss", False)
+    assert analysis.boss_name(names, {"bossId": "boss_99", "isHidden": True}) == ("未知 Boss", True)
+    # 历史胜负交替、奖杯更高，新局只会有首杀这一条高光
+    history = [rec(i, NOW - 3600 * (i + 1), ok=i % 2 == 0, trophy=1100) for i in range(6)]
+    new = rec(9, NOW, trophy=950, bosses=[{"bossId": "boss_99", "isKilled": True, "isHidden": True}])
+    assert analysis.highlights(new, history, names) == ["首杀隐藏 Boss"]
+    records = [new, rec(8, NOW - 60, bosses=[{"bossId": "boss_1"}, {"bossId": "boss_42"}, {}])]
+    assert analysis.unknown_bosses(records, names) == ["boss_42", "boss_99"]
+    assert analysis.unknown_bosses(records[1:], {**names, "boss_42": {"name": "x"}}) == []
+
+
+def test_astrbot_admin_can_diagnose_in_private_and_unknown_bosses_listed():
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            service, _ = make_service(store)  # 没填 admin_ids
+            store.save(binding("u", 1))
+            store.archive("u", "act3autochess", [rec(1, NOW - 60, bosses=[{"bossId": "boss_77", "isKilled": True}])], NOW)
+            denied = "仅限授权管理员在私聊中使用。"
+            assert (await service._command(store_mod.Chat(9, 5), "诊断", []))[0] == denied
+            assert (await service._command(store_mod.Chat(9, 5, 77, role="admin"), "诊断", []))[0] == denied, \
+                "群里的管理员身份不能用私聊管理指令"
+            report = (await service._command(store_mod.Chat(9, 5, role="admin"), "诊断", []))[0]
+            assert report.startswith("可露希尔的卫戍终端") and "boss_names.json 没收录的 Boss：boss_77" in report, report
+            listing = (await service._command(store_mod.Chat(9, 5, role="admin"), "用户", []))[0]
+            assert "博士u" in listing
+    asyncio.run(run())
+
+
+def test_expired_credentials_notify_once_in_the_right_place_after_quiet_hours():
+    class ExpiredClient(FakeClient):
+        async def get_garrison_history(self, cred, uid, season_id):
+            raise skland.SklandAuthError("测试：凭证失效")
+
+    async def run():
+        hour = datetime.now(TZ).hour
+        original_sleep = asyncio.sleep
+        service_mod.asyncio.sleep = lambda *_: original_sleep(0)
+        try:
+            tmp, store = make_store()
+            with tmp:
+                service, _ = make_service(store, push_quiet_hours=f"{hour}-{(hour + 2) % 24}")
+                service.client = ExpiredClient()
+                calls = []
+
+                async def send(chat, text, image, mention=None):
+                    calls.append((chat, text, mention))
+
+                service.send = send
+                in_group = store_mod.Binding(**{**binding("g", 1).__dict__, "push_group": 77})
+                friend = store_mod.Binding(**{**binding("f", 2).__dict__, "friend": True})
+                rebound = store_mod.Binding(**{**binding("r", 3).__dict__, "friend": True})
+                blocked = store_mod.Binding(**{**binding("b", 4).__dict__, "push_group": 88})
+                for b in (in_group, friend, rebound, blocked):
+                    store.save(b)
+                store.set_disabled(9, 88, {"推送"})
+
+                await service.poll_once()
+                assert calls == [], "免打扰时段内先不提醒"
+                assert all(not store.get(store_mod.Chat(9, u)).push for u in (1, 2, 3, 4)), "失效的人播报都关掉"
+                store.save(store_mod.Binding(**{**rebound.__dict__, "cred": "cred-new", "push": False}))
+
+                service.settings = dataclasses.replace(service.settings, quiet_hours=None)
+                await service.poll_once()
+                assert len(calls) == 2, calls
+                group_call = next(c for c in calls if c[0].group_id == 77)
+                assert group_call[1] == service_mod.EXPIRED_PUSH and group_call[2] == 1, "群里 @本人"
+                private_call = next(c for c in calls if c[0].group_id is None)
+                assert private_call[0].user_id == 2 and private_call[2] is None, "好友绑定的发私聊，不 @"
+                await service.poll_once()
+                assert len(calls) == 2, "只提醒一次"
+        finally:
+            service_mod.asyncio.sleep = original_sleep
+    asyncio.run(run())
 
 
 if __name__ == "__main__":

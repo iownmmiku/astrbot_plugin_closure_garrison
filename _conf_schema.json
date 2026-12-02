@@ -29,7 +29,7 @@
     "type": "string",
     "default": "",
     "description": "插件管理员的 QQ 号",
-    "hint": "多个号码用逗号分隔；能在私聊查绑定玩家、用 /卫戍 诊断，在群里也算群管理"
+    "hint": "多个号码用逗号分隔；能在私聊查绑定玩家、用 /卫戍 诊断，在群里也算群管理。AstrBot 管理员不用填"
   },
   "show_emote": {
     "type": "bool",

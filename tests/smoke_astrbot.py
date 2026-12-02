@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = ROOT.name
 BOT, GROUP = "10001", "700001"
 ALICE, BOB, TEMP, ADMIN = "20001", "20002", "20003", "20009"
+OWNER = "20010"  # AstrBot 面板里设的管理员，没填进插件的 admin_ids
 
 RESOURCE = {
     "versionInfo": {"seasonId": "act3autochess", "versionId": "V3_1", "phaseName": "规程·序列Ⅰ"},
@@ -367,6 +368,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     await db_helper.initialize()
     config = copy.deepcopy(dict(astrbot_config))
     config["wake_prefix"] = ["/", "+"]
+    config["admins_id"] = [OWNER]
     config["disable_metrics"] = True
     pipeline = PipelineContext(config, SimpleNamespace(context=fake_context), "offline-smoke", db_helper=db_helper)
     waking, dispatch = WakingCheckStage(), StarRequestSubStage()
@@ -398,7 +400,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     try:
         metadata = PluginManager._load_plugin_metadata(str(ROOT))
         assert metadata and metadata.name == NAME == main_mod.PLUGIN_NAME
-        assert metadata.author == "iownmmiku" and metadata.version == "0.1.2"
+        assert metadata.author == "iownmmiku" and metadata.version == "0.1.3"
         assert metadata.display_name == "可露希尔的卫戍终端"
         checks.append("真实 PluginManager 读取 metadata.yaml：名称、作者、版本、显示名")
 
@@ -699,12 +701,20 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         checks.append("模型工具 weishu_record：群里能查自己和群友，私聊只能查自己，未绑定会说明")
 
         fake.auth_fail.add("cred-bob")
+        pushed_before = len(platform.sent)
         await plugin.service.poll_once()
         bob = plugin.store.get(service_mod.Chat(int(BOT), int(BOB)))
         assert bob and not bob.push
+        assert len(platform.sent) == pushed_before + 1, platform.sent[pushed_before:]
+        umo, chain = platform.sent[-1]
+        assert umo == f"qq_smoke:GroupMessage:{GROUP}", umo
+        assert isinstance(chain.chain[0], At) and str(chain.chain[0].qq) == BOB, chain.chain
+        assert texts(chain).strip() == service_mod.EXPIRED_PUSH
+        await plugin.service.poll_once()
+        assert len(platform.sent) == pushed_before + 1, "凭证失效只提醒一次"
         _, sent = await run("/卫戍 查询", sender=BOB)
         assert texts(sent[0][1]) == service_mod.EXPIRED
-        checks.append("凭证失效：轮询自动关掉该人的播报，查询提示重新绑定")
+        checks.append("凭证失效：轮询自动关掉该人的播报，在订阅的群里 @本人 提醒一次；查询提示重新绑定")
 
         # ---- 临时私聊与管理员私聊 ----
         _, sent = await run("/卫戍 帮助", sender=TEMP, group=False, temp_group=GROUP)
@@ -724,10 +734,17 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         assert pngs(sent[0][1])
         _, sent = await run("/卫戍 诊断", sender=ADMIN, group=False)
         report = texts(sent[0][1])
-        assert report.startswith("可露希尔的卫戍终端 0.1.2 · 诊断") and "绑定 2 人" in report, report
+        assert report.startswith("可露希尔的卫戍终端 0.1.3 · 诊断") and "绑定 2 人" in report, report
         assert "森空岛连通：正常" in report and "鲍勃#2002（QQ 20002）" in report and "出错：森空岛凭证已失效" in report, report
         assert "cred-" not in report, "诊断里不能出现凭证"
-        checks.append("插件管理员私聊 /卫戍 诊断：数量、缓存、连通性、每个账号最近的错误（凭证失效），不含凭证")
+        assert "Boss 名表：" in report or "boss_names.json 没收录的 Boss：" in report, report
+        checks.append("插件管理员私聊 /卫戍 诊断：数量、缓存、连通性、每个账号最近的错误（凭证失效）、Boss 名表，不含凭证")
+
+        _, sent = await run("/卫戍 诊断", sender=OWNER, group=False)
+        assert texts(sent[0][1]).startswith("可露希尔的卫戍终端 0.1.3 · 诊断"), texts(sent[0][1])
+        _, sent = await run("/卫戍 诊断", sender=TEMP, group=False)
+        assert texts(sent[0][1]) == "仅限授权管理员在私聊中使用。"
+        checks.append("AstrBot 管理员不用填 admin_ids 也能私聊 /卫戍 诊断；普通人不行")
         _, sent = await run("/卫戍 用户", sender=ALICE, group=False)
         assert texts(sent[0][1]) == "仅限授权管理员在私聊中使用。"
         _, sent = await run("/卫戍 用户", sender=ADMIN)

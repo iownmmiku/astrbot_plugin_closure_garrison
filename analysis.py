@@ -110,9 +110,23 @@ def chinese_count(n: int) -> str:
     return str(n)
 
 
+UNKNOWN_BOSS = "未知 Boss"
+
+
 def boss_name(boss_names: dict, boss: dict) -> tuple[str, bool]:
+    """(名字, 是否隐藏 Boss)。boss_names.json 没收录的显示「未知 Boss」，编号由 /卫戍 诊断 列出。"""
     info = boss_names.get(str(boss.get("bossId") or "")) or {}
-    return info.get("name") or str(boss.get("bossId") or "?"), bool(boss.get("isHidden") or info.get("hidden"))
+    return info.get("name") or UNKNOWN_BOSS, bool(boss.get("isHidden") or info.get("hidden"))
+
+
+def unknown_bosses(records, boss_names: dict) -> list[str]:
+    """存档里出现过、但 boss_names.json 没收录的 Boss 编号（新赛季要补的）。"""
+    return sorted({
+        str(b.get("bossId"))
+        for r in records
+        for b in r.get("acBossInfo") or ()
+        if b.get("bossId") and str(b.get("bossId")) not in boss_names
+    })
 
 
 # ---------- 连胜与汇总 ----------
@@ -219,7 +233,7 @@ def highlights(record: dict, previous, boss_names: dict, season_id: str = "") ->
     for boss in record.get("acBossInfo") or ():
         name, hidden = boss_name(boss_names, boss)
         if boss.get("isKilled") and hidden and str(boss.get("bossId")) not in killed_before:
-            found.append(f"首杀隐藏 Boss「{name}」")
+            found.append("首杀隐藏 Boss" if name == UNKNOWN_BOSS else f"首杀隐藏 Boss「{name}」")
             break
 
     kills = number(record.get("killCnt"))

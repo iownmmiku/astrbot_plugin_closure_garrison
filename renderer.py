@@ -1036,13 +1036,10 @@ class WeishuRenderer:
             draw.rounded_rectangle((40, y, width - 40, y + 20 + 40 * min(len(bosses), 10)), 12, fill=PANEL, outline=BORDER, width=1)
             for i, b in enumerate(bosses[:10]):
                 ry = y + 14 + i * 40
-                bid = str(b.get("bossId") or "?")
-                binfo = self.boss_names.get(bid) or {}
-                bname = binfo.get("name") or bid
+                bname, hidden = analysis.boss_name(self.boss_names, b)
                 draw.text((64, ry), cut(draw, bname, font(17, True), 300), font=font(17, True), fill=TEXT)
                 color = GREEN if b.get("isKilled") else RED
                 draw.text((400, ry), "已击杀" if b.get("isKilled") else "未击杀", font=font(17, True), fill=color)
-                hidden = b.get("isHidden") or binfo.get("hidden")
                 if hidden:
                     draw.text((520, ry), "隐藏 Boss", font=font(15), fill=DIM)
             y += 20 + 40 * min(len(bosses), 10) + 16
@@ -1070,8 +1067,7 @@ class WeishuRenderer:
         killed_names = []
         for b in first_rec.get("acBossInfo") or []:
             if b.get("isKilled"):
-                binfo = self.boss_names.get(str(b.get("bossId") or "")) or {}
-                killed_names.append(binfo.get("name") or str(b.get("bossId") or ""))
+                killed_names.append(analysis.boss_name(self.boss_names, b)[0])
         boss_strip_h = 40 if killed_names else 0
         height = 172 + 18 + meta_h + boss_strip_h + sum(panel_heights) + 76
         img = Image.new("RGB", (width, height), BG)
