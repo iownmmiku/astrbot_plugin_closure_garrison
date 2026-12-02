@@ -30,6 +30,16 @@ class WeishuCommandInput(filter.CustomFilter):
         )
 
 
+def _group_role(event: AstrMessageEvent) -> str:
+    """发消息的人在群里的身份（OneBot 群消息的 sender.role）；AstrBot 管理员按 admin 算。"""
+    if event.is_admin():
+        return "admin"
+    raw = getattr(event.message_obj, "raw_message", None)
+    sender = raw.get("sender") if isinstance(raw, Mapping) else None
+    role = sender.get("role") if isinstance(sender, Mapping) else ""
+    return role if role in {"owner", "admin", "member"} else ""
+
+
 def _chat(event: AstrMessageEvent) -> Chat | None:
     user_id, bot_id = qq_id(event.get_sender_id()), qq_id(event.get_self_id())
     if user_id == bot_id:
@@ -40,7 +50,7 @@ def _chat(event: AstrMessageEvent) -> Chat | None:
             for part in event.get_messages() or ()
         ):
             return None
-        return Chat(bot_id, user_id, group_id=qq_id(event.get_group_id()))
+        return Chat(bot_id, user_id, group_id=qq_id(event.get_group_id()), role=_group_role(event))
     raw = getattr(event.message_obj, "raw_message", None)
     if isinstance(raw, Mapping) and raw.get("sub_type") == "group":
         sender = raw.get("sender")
@@ -68,7 +78,7 @@ def _tool_chat(event: AstrMessageEvent) -> Chat:
     return Chat(bot_id, user_id)
 
 
-@register(PLUGIN_NAME, "iownmmiku", "可露希尔的卫戍终端", "0.1.0")
+@register(PLUGIN_NAME, "iownmmiku", "可露希尔的卫戍终端", "0.1.1")
 class WeishuPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)

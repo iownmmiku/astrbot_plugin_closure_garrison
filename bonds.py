@@ -48,6 +48,8 @@ class ActiveBond:
     id: str
     label: str
     roster_based: bool = False
+    tier: int = 1
+    layer: int = 0
 
 
 def equipment_ids(member: dict) -> Iterator[str]:
@@ -116,7 +118,7 @@ def active_bonds(record: dict, catalog: dict, chars: dict, version: dict) -> lis
         bond = catalog.get(bond_id) or {}
         name = bond.get("name") or bond_id
         if not bond or not same_version:
-            result.append(ActiveBond(bond_id, f"{name} · {layer}层"))
+            result.append(ActiveBond(bond_id, f"{name} · {layer}层", layer=layer))
             continue
         base_count = _number(bond.get("activeCount"))
         harmony = int("maniShip" in activated and bond.get("bondType") == 1)
@@ -144,5 +146,11 @@ def active_bonds(record: dict, catalog: dict, chars: dict, version: dict) -> lis
             parts.append(participants)
         if layer or not participants:
             parts.append(f"{layer}层")
-        result.append(ActiveBond(bond_id, " · ".join(parts), roster_based))
+        result.append(ActiveBond(bond_id, " · ".join(parts), roster_based, tier, layer))
     return result
+
+
+def core_bonds(record: dict, catalog: dict, chars: dict, version: dict, limit: int = 2) -> tuple[str, ...]:
+    """这局的「主盟约」：档位最高、其次层数最多的 limit 个激活盟约，按 ID 排好，用来归类阵容。"""
+    ranked = sorted(active_bonds(record, catalog, chars, version), key=lambda b: (-b.tier, -b.layer, b.id))
+    return tuple(sorted(bond.id for bond in ranked[:limit]))

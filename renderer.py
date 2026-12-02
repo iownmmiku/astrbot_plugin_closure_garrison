@@ -239,6 +239,7 @@ class WeishuRenderer:
 
     # ---------- 资源映射 ----------
     def set_resource(self, resource: dict):
+        self.resource = resource
         self.chars = {c.get("charId"): c for c in resource.get("chars") or []}
         self.items = {i.get("itemId"): i for i in resource.get("items") or []}
         self.strategies = {s.get("strategyId"): s for s in resource.get("strategies") or []}

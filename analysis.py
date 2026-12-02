@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -410,6 +411,221 @@ def weekly(members, start: int, end: int) -> tuple[list[WeeklyRow], dict[str, tu
         if star.best_kills:
             awards["最佳一局"] = (star, f"击杀 {star.best_kills}")
     return rows, awards
+
+
+def day_window(now: datetime, hour: int) -> tuple[int, int, str]:
+    """群日报统计的 24 小时：截至今天 hour 点（还没到就截至昨天 hour 点）。返回 (开始, 结束, 结束那天的日期)。"""
+    local = now.astimezone(GAME_TIMEZONE)
+    end = datetime(local.year, local.month, local.day, hour, tzinfo=GAME_TIMEZONE)
+    if end > local:
+        end -= timedelta(days=1)
+    return int((end - timedelta(days=1)).timestamp()), int(end.timestamp()), f"{end:%Y-%m-%d}"
+
+
+def today_window(now: datetime) -> tuple[int, int]:
+    """今天 0 点到现在。"""
+    local = now.astimezone(GAME_TIMEZONE)
+    start = datetime(local.year, local.month, local.day, tzinfo=GAME_TIMEZONE)
+    return int(start.timestamp()), int(local.timestamp()) + 1
+
+
+# ---------- 免打扰 ----------
+def in_quiet(timestamp: float, quiet: tuple[int, int]) -> bool:
+    start, end = quiet
+    hour = datetime.fromtimestamp(timestamp, GAME_TIMEZONE).hour
+    return start <= hour < end if start < end else (hour >= start or hour < end)
+
+
+def quiet_window(timestamp: float, quiet: tuple[int, int]) -> tuple[int, int]:
+    """最近一次已经开始的免打扰时段 (开始, 结束)；正在时段里时，结束时间在将来。"""
+    start_hour, end_hour = quiet
+    local = datetime.fromtimestamp(timestamp, GAME_TIMEZONE)
+    midnight = datetime(local.year, local.month, local.day, tzinfo=GAME_TIMEZONE)
+    span = timedelta(hours=(end_hour - start_hour) % 24)
+    begin = midnight + timedelta(hours=start_hour)
+    if begin > local:
+        begin -= timedelta(days=1)
+    return int(begin.timestamp()), int((begin + span).timestamp())
+
+
+# ---------- 排名变化 ----------
+def rank_change(before: int, after: int, others: dict[str, int]) -> tuple[int, int, list[str]]:
+    """这局前后在群里的奖杯名次（并列不算在前面），以及这局超过的人（按奖杯从高到低）。"""
+    old = 1 + sum(1 for value in others.values() if value > before)
+    new = 1 + sum(1 for value in others.values() if value > after)
+    passed = [name for name, value in sorted(others.items(), key=lambda kv: -kv[1]) if before < value < after]
+    return old, new, passed
+
+
+# ---------- 筛选：模式和时间段 ----------
+MODE_WORDS = {
+    "单人": "SINGLE", "单人模拟": "SINGLE", "solo": "SINGLE", "single": "SINGLE",
+    "协同": "MULTI", "协同模拟": "MULTI", "联机": "MULTI", "双人": "MULTI", "组队": "MULTI", "multi": "MULTI",
+}
+SEASON_WORDS = {"赛季", "本赛季", "全部", "all"}
+
+
+@dataclass(frozen=True)
+class Scope:
+    mode: str | None = None
+    days: int | None = None
+
+    @property
+    def label(self) -> str:
+        mode = MODE_LABELS.get(self.mode, "全部模式") if self.mode else "全部模式"
+        return f"{mode} · {f'近 {self.days} 天' if self.days else '本赛季'}"
+
+
+def parse_scope(args) -> tuple[Scope, list[str]]:
+    """认出模式（单人 / 协同）和时间段（7天、近30天、本赛季），返回筛选条件和认不出的参数。"""
+    mode = days = None
+    unknown = []
+    for raw in args:
+        word = str(raw).strip().lower()
+        if word in MODE_WORDS:
+            mode = MODE_WORDS[word]
+        elif match := re.fullmatch(r"(?:近|最近)?(\d{1,3})(?:天|日|d)", word):
+            days = max(1, min(365, int(match[1])))
+        elif word in SEASON_WORDS:
+            days = None
+        elif word:
+            unknown.append(str(raw))
+    return Scope(mode, days), unknown
+
+
+def apply_scope(records, scope: Scope, now: float) -> list[dict]:
+    since = now - scope.days * 86400 if scope.days else None
+    return [
+        r for r in records
+        if (scope.mode is None or r.get("modeType") == scope.mode) and (since is None or end_time(r) >= since)
+    ]
+
+
+# ---------- 分队 / 盟约 / 干员表现 ----------
+STEADY_GAMES = 3  # 至少几局才参与「最拿手 / 最坑」评选
+
+
+@dataclass
+class Perf:
+    key: str
+    games: int = 0
+    wins: int = 0
+    trophy: int = 0
+    rounds: int = 0
+    rounded: int = 0  # 有回合数记录的局数
+    extra: int = 0  # 盟约是层数总和，干员是精锐次数
+
+    @property
+    def win_rate(self) -> float:
+        return self.wins / self.games if self.games else 0.0
+
+    @property
+    def avg_trophy(self) -> float:
+        return self.trophy / self.games if self.games else 0.0
+
+    @property
+    def avg_round(self) -> float | None:
+        return self.rounds / self.rounded if self.rounded else None
+
+    @property
+    def avg_extra(self) -> float:
+        return self.extra / self.games if self.games else 0.0
+
+
+def performance(records, keys) -> list[Perf]:
+    """keys(记录) 返回 {键: 附加数值}；结果按场次排。"""
+    table: dict[str, Perf] = {}
+    for record in records:
+        win, delta, passed = is_win(record), trophy_delta(record), number(record.get("passRound"))
+        for key, extra in keys(record).items():
+            perf = table.setdefault(key, Perf(key))
+            perf.games += 1
+            perf.wins += win
+            perf.trophy += delta
+            perf.extra += int(extra)
+            if passed > 0:
+                perf.rounds += passed
+                perf.rounded += 1
+    return sorted(table.values(), key=lambda p: (-p.games, -p.wins, str(p.key)))
+
+
+def band_keys(record: dict) -> dict:
+    band = record.get("bandId")
+    return {band: 0} if band else {}
+
+
+def bond_keys(record: dict) -> dict:
+    return {
+        row["bondId"]: number(row.get("layer"))
+        for row in record.get("bondInfo") or ()
+        if row.get("activate") and row.get("bondId")
+    }
+
+
+def operator_keys(record: dict) -> dict:
+    found = {}
+    for member in record.get("chessSquad") or ():
+        char_id = (member.get("chessInfo") or {}).get("charId") or member.get("charId")
+        if char_id:
+            found[char_id] = max(found.get(char_id, 0), int(number(member.get("mergeLevel")) > 0))
+    return found
+
+
+def best_and_worst(perfs, min_games: int = STEADY_GAMES) -> tuple[Perf | None, Perf | None]:
+    """局数够的里面胜率最高和最低的。只有一项够格、或者胜率全都一样时分不出高下，两个都不给。"""
+    steady = [p for p in perfs if p.games >= min_games]
+    if len(steady) < 2 or len({round(p.win_rate, 6) for p in steady}) < 2:
+        return None, None
+    best = max(steady, key=lambda p: (p.win_rate, p.avg_trophy, p.games))
+    worst = min(steady, key=lambda p: (p.win_rate, p.avg_trophy, -p.games))
+    return best, worst
+
+
+def average_round(records) -> float | None:
+    rounds = [n for r in records if (n := number(r.get("passRound"))) > 0]
+    return sum(rounds) / len(rounds) if rounds else None
+
+
+# ---------- 拿手阵容 ----------
+@dataclass
+class Lineup:
+    bonds: tuple[str, ...]
+    games: int
+    wins: int
+    trophy: int
+    operators: Counter  # 赢下的局里各干员出场次数（一局都没赢就用全部局）
+    items: Counter
+    bands: Counter
+
+    @property
+    def win_rate(self) -> float:
+        return self.wins / self.games if self.games else 0.0
+
+    @property
+    def avg_trophy(self) -> float:
+        return self.trophy / self.games if self.games else 0.0
+
+
+def lineups(records, core, limit: int = 3, min_games: int = 2) -> list[Lineup]:
+    """按主盟约（core(记录) 返回的盟约组合）归类，挑赢得最多的几套；不足 min_games 局的排在后面。"""
+    groups: dict[tuple, list[dict]] = defaultdict(list)
+    for record in records:
+        if key := core(record):
+            groups[key].append(record)
+    found = []
+    for key, rows in groups.items():
+        wins = [r for r in rows if is_win(r)]
+        basis = wins or rows
+        operators: Counter = Counter()
+        items: Counter = Counter()
+        for record in basis:
+            operators.update(operator_keys(record).keys())
+            for member in record.get("chessSquad") or ():
+                items.update(equipment_ids(member))
+        bands = Counter(r.get("bandId") for r in basis if r.get("bandId"))
+        found.append(Lineup(key, len(rows), len(wins), sum(map(trophy_delta, rows)), operators, items, bands))
+    found.sort(key=lambda x: (x.games >= min_games, x.wins, x.win_rate, x.games), reverse=True)
+    return found[:limit]
 
 
 # ---------- 两人对比 ----------

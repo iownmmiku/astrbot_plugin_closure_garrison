@@ -14,6 +14,8 @@ class Chat:
     user_id: int
     group_id: int | None = None
     temporary_group: int | None = None
+    # 发指令的人在群里的身份：owner / admin / member，AstrBot 管理员也记作 admin；不参与比较
+    role: str = field(default="", compare=False)
 
     @property
     def owner(self) -> tuple[int, int]:
@@ -39,6 +41,14 @@ class Binding:
     @property
     def destination(self) -> Chat:
         return Chat(self.bot_id, self.user_id, self.push_group)
+
+
+GROUP_COLUMNS = {
+    "daily": "INTEGER NOT NULL DEFAULT 0",
+    "last_daily": "TEXT NOT NULL DEFAULT ''",
+    "disabled": "TEXT NOT NULL DEFAULT ''",  # 本群关掉的指令，逗号分隔
+}
+REPORT_COLUMNS = {"weekly": "last_weekly", "daily": "last_daily"}
 
 
 class WeishuStore:
@@ -88,7 +98,17 @@ class WeishuStore:
                     uid TEXT NOT NULL, key TEXT NOT NULL, text TEXT NOT NULL,
                     PRIMARY KEY (uid, key)
                 );
+                -- 开了隐身的人：不进任何群的排行、周报、日报、对比和排名播报
+                CREATE TABLE IF NOT EXISTS hidden_users (
+                    bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                    PRIMARY KEY (bot_id, user_id)
+                );
             """)
+            # 老版本建的 group_settings 没有日报和禁用指令这几列，补上
+            existing = {row["name"] for row in conn.execute("PRAGMA table_info(group_settings)")}
+            for name, declaration in GROUP_COLUMNS.items():
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE group_settings ADD COLUMN {name} {declaration}")
 
     @contextmanager
     def connect(self):
@@ -131,6 +151,7 @@ class WeishuStore:
     def remove(self, chat: Chat) -> None:
         with self.connect() as conn:
             conn.execute("DELETE FROM bindings WHERE bot_id=? AND user_id=?", chat.owner)
+            conn.execute("DELETE FROM hidden_users WHERE bot_id=? AND user_id=?", chat.owner)
 
     def delivered(self, key: tuple) -> bool:
         with self.connect() as conn:
@@ -168,6 +189,20 @@ class WeishuStore:
                 "SELECT body FROM matches WHERE uid=? AND season=? ORDER BY end_ts DESC", (uid, season)
             ).fetchall()
         return [json.loads(row["body"]) for row in rows]
+
+    def latest_trophy(self, uid: str, season: str) -> int | None:
+        """存档里最近一局结算后的奖杯，没有记录就是 None。"""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT body FROM matches WHERE uid=? AND season=? ORDER BY end_ts DESC LIMIT 10", (uid, season)
+            ).fetchall()
+        for row in rows:
+            value = json.loads(row["body"]).get("trophyAfter")
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                continue
+        return None
 
     def latest_end(self, uid: str, season: str) -> int:
         """存档里最近一局的结束时间（秒），没有就是 0。"""
@@ -245,16 +280,33 @@ class WeishuStore:
                 (bot_id, group_id, user_id, int(time.time())),
             )
 
-    def group_bindings(self, bot_id: int, group_id: int) -> list[Binding]:
-        """在这个群用过卫戍指令、并且已绑定的人。"""
+    def group_bindings(self, bot_id: int, group_id: int, include_hidden: bool = False) -> list[Binding]:
+        """在这个群用过卫戍指令、并且已绑定的人；默认不含开了隐身的人。"""
+        hidden = "" if include_hidden else (
+            " AND NOT EXISTS (SELECT 1 FROM hidden_users h WHERE h.bot_id=b.bot_id AND h.user_id=b.user_id)"
+        )
         with self.connect() as conn:
             rows = conn.execute(
-                """SELECT b.* FROM bindings b JOIN members m
+                f"""SELECT b.* FROM bindings b JOIN members m
                    ON m.bot_id=b.bot_id AND m.user_id=b.user_id
-                   WHERE m.bot_id=? AND m.group_id=? ORDER BY b.user_id""",
+                   WHERE m.bot_id=? AND m.group_id=?{hidden} ORDER BY b.user_id""",
                 (bot_id, group_id),
             ).fetchall()
         return [Binding(**row) for row in rows]
+
+    # ---------- 隐身 ----------
+    def set_hidden(self, bot_id: int, user_id: int, hidden: bool) -> None:
+        with self.connect() as conn:
+            if hidden:
+                conn.execute("INSERT OR IGNORE INTO hidden_users VALUES (?, ?)", (bot_id, user_id))
+            else:
+                conn.execute("DELETE FROM hidden_users WHERE bot_id=? AND user_id=?", (bot_id, user_id))
+
+    def is_hidden(self, bot_id: int, user_id: int) -> bool:
+        with self.connect() as conn:
+            return conn.execute(
+                "SELECT 1 FROM hidden_users WHERE bot_id=? AND user_id=?", (bot_id, user_id)
+            ).fetchone() is not None
 
     def is_member(self, bot_id: int, group_id: int, user_id: int) -> bool:
         with self.connect() as conn:
@@ -263,34 +315,76 @@ class WeishuStore:
                 (bot_id, group_id, user_id),
             ).fetchone() is not None
 
-    def set_weekly(self, bot_id: int, group_id: int, enabled: bool) -> None:
+    # ---------- 群周报 / 群日报 ----------
+    def set_report(self, bot_id: int, group_id: int, kind: str, enabled: bool) -> None:
+        """kind 是 weekly 或 daily。"""
+        column = _report_column(kind)
         with self.connect() as conn:
             conn.execute(
-                """INSERT INTO group_settings (bot_id, group_id, weekly) VALUES (?, ?, ?)
-                   ON CONFLICT (bot_id, group_id) DO UPDATE SET weekly=excluded.weekly""",
+                f"""INSERT INTO group_settings (bot_id, group_id, {column}) VALUES (?, ?, ?)
+                   ON CONFLICT (bot_id, group_id) DO UPDATE SET {column}=excluded.{column}""",
                 (bot_id, group_id, int(enabled)),
             )
 
-    def weekly_enabled(self, bot_id: int, group_id: int) -> bool:
+    def report_enabled(self, bot_id: int, group_id: int, kind: str) -> bool:
+        column = _report_column(kind)
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT weekly FROM group_settings WHERE bot_id=? AND group_id=?", (bot_id, group_id)
+                f"SELECT {column} FROM group_settings WHERE bot_id=? AND group_id=?", (bot_id, group_id)
             ).fetchone()
-        return bool(row and row["weekly"])
+        return bool(row and row[column])
 
-    def weekly_groups(self) -> list[tuple[int, int, str]]:
+    def report_groups(self, kind: str) -> list[tuple[int, int, str]]:
+        """开了这种报告的群：(bot_id, group_id, 上次发的周期编号)。"""
+        column = _report_column(kind)
+        last = REPORT_COLUMNS[kind]
         with self.connect() as conn:
-            rows = conn.execute(
-                "SELECT bot_id, group_id, last_weekly FROM group_settings WHERE weekly=1"
-            ).fetchall()
-        return [(row["bot_id"], row["group_id"], row["last_weekly"]) for row in rows]
+            rows = conn.execute(f"SELECT bot_id, group_id, {last} FROM group_settings WHERE {column}=1").fetchall()
+        return [(row["bot_id"], row["group_id"], row[last]) for row in rows]
 
-    def mark_weekly(self, bot_id: int, group_id: int, week: str) -> None:
+    def mark_report(self, bot_id: int, group_id: int, kind: str, period: str) -> None:
+        last = REPORT_COLUMNS[kind]
         with self.connect() as conn:
             conn.execute(
-                "UPDATE group_settings SET last_weekly=? WHERE bot_id=? AND group_id=?",
-                (week, bot_id, group_id),
+                f"UPDATE group_settings SET {last}=? WHERE bot_id=? AND group_id=?", (period, bot_id, group_id)
             )
+
+    # ---------- 群里关掉的指令 ----------
+    def disabled_commands(self, bot_id: int, group_id: int) -> set[str]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT disabled FROM group_settings WHERE bot_id=? AND group_id=?", (bot_id, group_id)
+            ).fetchone()
+        return {name for name in (row["disabled"] if row else "").split(",") if name}
+
+    def set_disabled(self, bot_id: int, group_id: int, commands: set[str]) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """INSERT INTO group_settings (bot_id, group_id, disabled) VALUES (?, ?, ?)
+                   ON CONFLICT (bot_id, group_id) DO UPDATE SET disabled=excluded.disabled""",
+                (bot_id, group_id, ",".join(sorted(commands))),
+            )
+
+    # ---------- 诊断 ----------
+    def stats(self) -> dict[str, int]:
+        """各表的行数，诊断指令用；不含任何凭证。"""
+        queries = {
+            "bindings": "SELECT COUNT(*) FROM bindings",
+            "push": "SELECT COUNT(*) FROM bindings WHERE push=1",
+            "hidden": "SELECT COUNT(*) FROM hidden_users",
+            "matches": "SELECT COUNT(*) FROM matches",
+            "comments": "SELECT COUNT(*) FROM comments",
+            "weekly": "SELECT COUNT(*) FROM group_settings WHERE weekly=1",
+            "daily": "SELECT COUNT(*) FROM group_settings WHERE daily=1",
+        }
+        with self.connect() as conn:
+            return {key: int(conn.execute(sql).fetchone()[0]) for key, sql in queries.items()}
+
+
+def _report_column(kind: str) -> str:
+    if kind not in REPORT_COLUMNS:
+        raise ValueError(f"未知的群报告类型：{kind}")
+    return kind
 
 
 def end_time(record: dict) -> int:

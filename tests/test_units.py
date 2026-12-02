@@ -329,6 +329,263 @@ def test_cards_render_with_rare_name_empty_squad_and_help():
             assert data[:4] == b"\x89PNG"
 
 
+# ---------- 战绩分析：筛选、表现、拿手阵容 ----------
+def test_scope_parsing_and_filter():
+    scope, unknown = analysis.parse_scope(["单人", "近7天", "胡写"])
+    assert scope == analysis.Scope("SINGLE", 7) and unknown == ["胡写"]
+    assert scope.label == "单人模拟 · 近 7 天"
+    assert analysis.parse_scope(["协同", "30d"])[0] == analysis.Scope("MULTI", 30)
+    assert analysis.parse_scope(["999天"])[0].days == 365 and analysis.parse_scope([])[0].label == "全部模式 · 本赛季"
+    rows = [rec(1, NOW - 3600), rec(2, NOW - 10 * 86400), rec(3, NOW - 3600, mode="MULTI")]
+    assert [r["id"] for r in analysis.apply_scope(rows, analysis.Scope("SINGLE", 7), NOW)] == ["r1"]
+    assert len(analysis.apply_scope(rows, analysis.Scope(), NOW)) == 3
+
+
+def test_performance_best_worst_and_average_round():
+    rows = []
+    for i in range(8):
+        r = rec(i, NOW - i * 3600, ok=i < 4)
+        r["bandId"] = "good" if i < 4 else "bad"
+        r["passRound"] = 10 + i if i % 2 == 0 else 0  # 有的局没有回合数
+        rows.append(r)
+    rows.append(dict(rec(9, NOW), bandId="rare"))
+    perfs = analysis.performance(rows, analysis.band_keys)
+    good = next(p for p in perfs if p.key == "good")
+    assert (good.games, good.wins, good.win_rate) == (4, 4, 1.0)
+    assert good.avg_round == 11.0, "没有回合数的局不算进平均回合"
+    best, worst = analysis.best_and_worst(perfs)
+    assert best.key == "good" and worst.key == "bad", "不足 3 局的 rare 不参评"
+    assert analysis.best_and_worst([good]) == (None, None), "只有一项分不出高下"
+    twin = analysis.Perf("twin", games=4, wins=4)
+    assert analysis.best_and_worst([good, twin]) == (None, None), "胜率一样也分不出"
+    assert analysis.average_round([rec(1, NOW)]) is None
+
+
+def test_lineups_group_by_core_bonds():
+    bonds = importlib.import_module(f"{PKG}.bonds")
+    catalog = {
+        "a": {"bondId": "a", "name": "甲", "activeCount": 2, "effect": "<在场2名【甲】干员>时生效；<在场4名【甲】干员>时强化"},
+        "b": {"bondId": "b", "name": "乙", "activeCount": 1, "effect": "<在场1名【乙】干员>时生效"},
+        "c": {"bondId": "c", "name": "丙", "activeCount": 1, "effect": "<在场1名【丙】干员>时生效"},
+    }
+    chars = {f"op{i}": {"charId": f"op{i}", "bonds": [{"bondId": "a"}]} for i in range(4)}
+    chars["tank"] = {"charId": "tank", "bonds": [{"bondId": "b"}]}
+    version = {"versionId": "V3_1"}
+    squad = [{"chessInfo": {"charId": f"op{i}"}, "equips": ["sword"]} for i in range(4)] + [{"chessInfo": {"charId": "tank"}}]
+
+    def game(i, ok, active):
+        r = rec(i, NOW - i * 60, ok=ok, squad=squad)
+        r["bondInfo"] = [{"bondId": b, "activate": True, "layer": layer} for b, layer in active]
+        r["bandId"] = "band_x"
+        return r
+
+    rows = [game(1, True, [("a", 0), ("b", 0), ("c", 3)]), game(2, True, [("a", 0), ("b", 0)]),
+            game(3, False, [("a", 0), ("b", 0)]), game(4, True, [("c", 9)])]
+    core = lambda r: bonds.core_bonds(r, catalog, chars, version)  # noqa: E731
+    assert core(rows[0]) == ("a", "c"), "甲 4 人强化到 Ⅱ 档排第一，其次层数最多的丙"
+    assert core(rows[1]) == ("a", "b")
+    found = analysis.lineups(rows, core)
+    assert found[0].bonds == ("a", "b") and (found[0].games, found[0].wins) == (2, 1)
+    assert found[0].operators["op0"] == 1, "核心干员只数赢下的局"
+    assert found[0].items["sword"] == 4 and found[0].bands["band_x"] == 1
+    assert [x.games for x in found[1:]] == [1, 1], "不足 2 局的排在后面"
+
+
+# ---------- 免打扰、日报窗口、排名变化 ----------
+def test_quiet_hours_parsing_and_windows():
+    parse = settings_mod.parse_quiet_hours
+    assert parse("0-8") == (0, 8) and parse("23~7") == (23, 7) and parse(" 22 至 6 ") == (22, 6)
+    assert parse("") is None and parse("8-8") is None and parse("25-3") is None and parse("abc") is None
+    assert parse("20-24") == (20, 0)
+    assert settings_mod.AppSettings.from_config({"push_quiet_hours": "1-7"}).quiet_hours == (1, 7)
+    at = lambda h, m=0: datetime(2026, 12, 2, h, m, tzinfo=TZ).timestamp()  # noqa: E731
+    assert analysis.in_quiet(at(3), (0, 8)) and not analysis.in_quiet(at(8), (0, 8))
+    assert analysis.in_quiet(at(23, 30), (23, 7)) and analysis.in_quiet(at(6), (23, 7)) and not analysis.in_quiet(at(12), (23, 7))
+    assert analysis.quiet_window(at(9), (0, 8)) == (int(at(0)), int(at(8)))
+    start, end = analysis.quiet_window(at(5), (23, 7))
+    assert start == int(at(23) - 86400) and end == int(at(7)), "跨午夜的时段从前一天晚上算起"
+
+
+def test_day_window_and_rank_change():
+    at = lambda h: datetime(2026, 12, 2, h, 30, tzinfo=TZ)  # noqa: E731
+    start, end, day = analysis.day_window(at(23), 23)
+    assert end - start == 86400 and day == "2026-12-02" and datetime.fromtimestamp(end, TZ).hour == 23
+    assert analysis.day_window(at(10), 23)[2] == "2026-12-01", "还没到点就算到昨天"
+    old, new, passed = analysis.rank_change(1000, 1100, {"甲": 1050, "乙": 1200, "丙": 900, "丁": 1000})
+    assert (old, new, passed) == (3, 2, ["甲"])
+    assert analysis.rank_change(1000, 1050, {"甲": 1050})[:2] == (2, 1), "追平不算在前面，但不算超过"
+    assert analysis.rank_change(1000, 1050, {"甲": 1050})[2] == []
+
+
+# ---------- 存储：老库升级、隐身、群设置 ----------
+def test_old_group_settings_table_is_upgraded():
+    import sqlite3
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "bindings.sqlite3"
+        with sqlite3.connect(path) as conn:
+            conn.execute("""CREATE TABLE group_settings (bot_id INTEGER NOT NULL, group_id INTEGER NOT NULL,
+                            weekly INTEGER NOT NULL DEFAULT 0, last_weekly TEXT NOT NULL DEFAULT '',
+                            PRIMARY KEY (bot_id, group_id))""")
+            conn.execute("INSERT INTO group_settings VALUES (9, 5, 1, '2026-W48')")
+        conn.close()
+        store = astr_store.AstrStore(Path(tmp))
+        assert store.report_groups("weekly") == [(9, 5, "2026-W48")], "老数据保留"
+        assert store.report_groups("daily") == [] and store.disabled_commands(9, 5) == set()
+        store.set_report(9, 5, "daily", True)
+        store.mark_report(9, 5, "daily", "2026-12-02")
+        store.set_disabled(9, 5, {"排行", "对比"})
+        assert store.report_groups("daily") == [(9, 5, "2026-12-02")] and store.disabled_commands(9, 5) == {"排行", "对比"}
+        assert store.report_enabled(9, 5, "weekly") and store.stats()["daily"] == 1
+
+
+def test_hidden_users_leave_group_lists():
+    tmp, store = make_store()
+    with tmp:
+        for uid, user in (("a", 1), ("b", 2)):
+            store.save(binding(uid, user))
+            store.touch_member(9, 77, user)
+        store.set_hidden(9, 2, True)
+        assert [b.uid for b in store.group_bindings(9, 77)] == ["a"]
+        assert len(store.group_bindings(9, 77, include_hidden=True)) == 2
+        store.remove(store_mod.Chat(9, 2))
+        assert not store.is_hidden(9, 2), "解绑时一起清掉"
+
+
+# ---------- 百科 ----------
+def test_wiki_search_and_clean():
+    wiki = importlib.import_module(f"{PKG}.wiki")
+    resource = {
+        "bonds": [{"bondId": "swift", "name": "灵巧", "effect": "<@ba.kw><在场2名【灵巧】干员></>时生效",
+                   "chars": [{"charId": "c2"}]}],
+        "chars": [{"charId": "c1", "name": "灵巧近卫", "shopLevel": 2, "bonds": [{"bondId": "swift"}]},
+                  {"charId": "c2", "name": "测试术师", "shopLevel": 4}],
+        "items": [{"itemId": "i1", "name": "测试长剑", "desc": "攻击力<@ba.vup>+20%</>"}],
+        "strategies": [{"strategyId": "s1", "initiatorName": "可露希尔", "name": "全能分队"}],
+    }
+    assert [e.label for e in wiki.search(resource, "灵巧")] == ["盟约「灵巧」"], "名字完全一样的优先"
+    assert {e.id for e in wiki.search(resource, "测试")} == {"c2", "i1"}
+    assert wiki.search(resource, "灵巧", "char")[0].id == "c1"
+    assert wiki.search(resource, "可露希尔")[0].kind == "band" and wiki.search(resource, "全能分队")[0].id == "s1"
+    assert wiki.search(resource, "  ") == [] and wiki.search(resource, "不存在") == []
+    assert wiki.texts(resource["bonds"][0]) == [("效果", "在场2名【灵巧】干员时生效")]
+    assert wiki.texts(resource["items"][0]) == [("说明", "攻击力+20%")]
+    assert [c["charId"] for c in wiki.bond_members(resource, "swift")] == ["c1", "c2"]
+    assert [b["name"] for b in wiki.char_bonds(resource, resource["chars"][0])] == ["灵巧"]
+
+
+# ---------- 服务：权限、禁用指令、排名播报、免打扰汇总 ----------
+def test_group_admin_switches_and_disabled_commands():
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            service, _ = make_service(store, admin_ids="555")
+            member = store_mod.Chat(9, 1, 77, role="member")
+            owner = store_mod.Chat(9, 2, 77, role="owner")
+            assert (await service._command(member, "周报", ["开"]))[0] == service_mod.GROUP_ADMIN
+            assert "已开启本群日报" in (await service._command(owner, "日报", ["开"]))[0]
+            assert store.report_enabled(9, 77, "daily")
+            assert (await service._command(member, "禁用", ["排行"]))[0] == service_mod.GROUP_ADMIN
+            assert "已在本群关掉：排行" in (await service._command(store_mod.Chat(9, 555, 77), "禁用", ["rank"]))[0]
+            assert "本群已关闭「排行」" in (await service._command(member, "排行", []))[0]
+            assert "不能关" in (await service._command(owner, "禁用", ["帮助"]))[0]
+            assert "本群已关闭「百科」" not in (await service._command(member, "百科", []))[0]
+            await service._command(owner, "禁用", ["百科"])
+            assert "本群已关闭「百科」" in (await service._command(member, "干员", ["近卫"]))[0], "干员带名字算百科"
+            assert (await service._command(member, "干员", []))[0] == service_mod.UNBOUND, "不带名字是个人干员图鉴"
+            await service._command(owner, "启用", ["排行", "百科"])
+            assert store.disabled_commands(9, 77) == set()
+            assert "已开启隐身" in (await service._command(member, "隐身", ["开"]))[0] and store.is_hidden(9, 1)
+    asyncio.run(run())
+
+
+def test_rank_lines_skip_hidden_members():
+    tmp, store = make_store()
+    with tmp:
+        service, _ = make_service(store)
+        season = "act3autochess"
+        people = {}
+        for uid, user, trophy in (("a", 1, 1050), ("b", 2, 1080), ("c", 3, 1200)):
+            b = store_mod.Binding(**{**binding(uid, user).__dict__, "push_group": 77, "nickname": f"博士{uid}#1"})
+            store.save(b)
+            store.touch_member(9, 77, user)
+            store.archive(uid, season, [rec(user, NOW - 600, trophy=trophy)], NOW)
+            people[uid] = b
+        game = dict(rec(9, NOW, trophy=1100), trophyBefore=1040)
+        store.archive("a", season, [game], NOW)
+        assert service._rank_lines(people["a"], [(people["a"], game)], season) == ["博士a 超过 博士b，升到本群奖杯第 2"]
+        store.set_hidden(9, 2, True)
+        assert service._rank_lines(people["a"], [(people["a"], game)], season) == [], "隐身的人不算名次"
+        store.set_hidden(9, 1, True)
+        assert service._rank_lines(people["a"], [(people["a"], game)], season) == []
+        private = store_mod.Binding(**{**people["c"].__dict__, "push_group": None})
+        assert service._rank_lines(private, [(private, game)], season) == [], "私聊播报不写排名"
+
+
+def test_quiet_hours_hold_pushes_then_send_one_digest():
+    class HistoryClient(FakeClient):
+        def __init__(self, records):
+            super().__init__()
+            self.records = records
+
+        async def get_garrison_history(self, cred, uid, season_id):
+            self.history_calls.append(uid)
+            return list(self.records)
+
+    async def run():
+        hour = datetime.now(TZ).hour
+        holding = (hour, (hour + 2) % 24)
+        finished = ((hour - 3) % 24, (hour - 1) % 24)
+        start, _ = analysis.quiet_window(time.time(), finished)
+        games = [rec(1, start + 600, trophy=1010), rec(2, start + 1800, trophy=1030), rec(3, start + 2400, ok=False)]
+        original_sleep = asyncio.sleep
+        service_mod.asyncio.sleep = lambda *_: original_sleep(0)
+        try:
+            for quiet, expected in ((holding, 0), (finished, 1)):
+                tmp, store = make_store()
+                with tmp:
+                    service, sent = make_service(store, push_quiet_hours=f"{quiet[0]}-{quiet[1]}")
+                    service.client = HistoryClient(games)
+                    store.save(binding("u", since=start - 60, season="act3autochess"))
+                    await service.poll_once()
+                    assert len(sent) == expected, (quiet, len(sent))
+                    if expected:
+                        chat, text, image = sent[0]
+                        assert text.startswith("卫戍协议 · 免打扰时段") and "博士u：3 局 2 胜，奖杯" in text, text
+                        assert image[:4] == b"\x89PNG"
+                        await service.poll_once()
+                        assert len(sent) == 1, "汇总过的局不再单独播报"
+        finally:
+            service_mod.asyncio.sleep = original_sleep
+    asyncio.run(run())
+
+
+def test_new_cards_render_with_sparse_resource():
+    import httpx
+
+    insight = importlib.import_module(f"{PKG}.insight_cards")
+    wiki = importlib.import_module(f"{PKG}.wiki")
+    resource = {"versionInfo": {"seasonId": "act3autochess", "versionId": "V3_1"}, "chars": [], "items": [],
+                "strategies": [], "bonds": [{"bondId": "x", "name": "某盟约"}], "image": []}
+    player = {"uid": "1", "nickname": "博士#1", "channel": "官服"}
+    rows = [dict(rec(i, NOW - i * 3600, ok=i % 2 == 0), bondInfo=[{"bondId": "x", "activate": True, "layer": 2}])
+            for i in range(5)]
+    with tempfile.TemporaryDirectory() as tmp, httpx.Client() as client:
+        c = insight.GarrisonCards(Path(tmp), client, resource)
+        found = analysis.lineups(rows, c.core)
+        for data in (
+            c.render_analysis_card(player, rows, "全部模式 · 本赛季"),
+            c.render_analysis_card(player, [], "单人模拟 · 近 7 天"),
+            c.render_lineup_card(player, found, "全部模式 · 本赛季", len(rows)),
+            c.render_lineup_card(player, [], "全部模式 · 本赛季", 0),
+            c.render_profile_card(player, rows),
+            c.render_profile_card(player, []),
+            c.render_wiki_card(wiki.search(resource, "某盟约")[0]),
+            c.render_weekly_card([], {}, {}, NOW - 86400, NOW, "今日", "群日报", "%m-%d %H:%M"),
+        ):
+            assert data[:4] == b"\x89PNG"
+
+
 if __name__ == "__main__":
     tests = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_") and inspect.isfunction(fn)]
     failed = 0

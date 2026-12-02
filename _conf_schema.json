@@ -28,8 +28,8 @@
   "admin_ids": {
     "type": "string",
     "default": "",
-    "description": "允许在私聊查询绑定玩家的 QQ 号",
-    "hint": "多个号码用逗号分隔"
+    "description": "插件管理员的 QQ 号",
+    "hint": "多个号码用逗号分隔；能在私聊查绑定玩家、用 /卫戍 诊断，在群里也算群管理"
   },
   "show_emote": {
     "type": "bool",
@@ -70,6 +70,18 @@
     "type": "int",
     "default": 10,
     "description": "群周报每周一几点后发送（0-23，北京时间）",
-    "hint": "群里发送 /卫戍 周报 开 才会自动发"
+    "hint": "群管理在群里发送 /卫戍 周报 开 才会自动发"
+  },
+  "daily_hour": {
+    "type": "int",
+    "default": 23,
+    "description": "群日报每天几点后发送（0-23，北京时间）",
+    "hint": "统计到这个整点为止的 24 小时；群管理在群里发送 /卫戍 日报 开 才会自动发"
+  },
+  "push_quiet_hours": {
+    "type": "string",
+    "default": "",
+    "description": "新对局播报免打扰时段（北京时间）",
+    "hint": "例如 0-8 表示 0 点到 8 点不播报，8 点后把这段时间的对局合成一条发；留空表示不设"
   }
 }

@@ -1,4 +1,25 @@
+import re
 from dataclasses import dataclass
+
+
+def _int(config, key: str, default: int, low: int, high: int | None = None) -> int:
+    try:
+        value = int(config.get(key, default))
+    except (TypeError, ValueError):
+        value = default
+    value = max(low, value)
+    return min(high, value) if high is not None else value
+
+
+def parse_quiet_hours(text) -> tuple[int, int] | None:
+    """「0-8」「23~7」「22 至 6」这类写法转成 (开始小时, 结束小时)，结束不含；写错或留空返回 None。"""
+    match = re.fullmatch(r"\s*(\d{1,2})\s*(?:-|~|～|－|—|到|至)\s*(\d{1,2})\s*", str(text or ""))
+    if not match:
+        return None
+    start, end = int(match[1]), int(match[2]) % 24
+    if start > 23 or int(match[2]) > 24 or start == end:
+        return None
+    return start, end
 
 
 @dataclass(frozen=True)
@@ -15,6 +36,8 @@ class AppSettings:
     ai_comment_scope: str = "全部对局"
     ai_comment_daily_limit: int = 30
     weekly_hour: int = 10
+    daily_hour: int = 23
+    quiet_hours: tuple[int, int] | None = None
 
     @classmethod
     def from_config(cls, config):
@@ -26,14 +49,6 @@ class AppSettings:
             for entry in raw_admins
             if (value := str(entry).strip()).isascii() and value.isdecimal()
         )
-        try:
-            hour = int(config.get("weekly_hour", 10))
-        except (TypeError, ValueError):
-            hour = 10
-        try:
-            daily = max(0, int(config.get("ai_comment_daily_limit", 30)))
-        except (TypeError, ValueError):
-            daily = 30
         return cls(
             weishu_proxy_url=str(config.get("proxy") or "").strip(),
             weishu_poll_seconds=max(120, int(config.get("poll_interval_seconds") or 300)),
@@ -45,6 +60,8 @@ class AppSettings:
             ai_comment=bool(config.get("ai_comment", True)),
             ai_comment_provider=str(config.get("ai_comment_provider") or "").strip(),
             ai_comment_scope=str(config.get("ai_comment_scope") or "全部对局"),
-            ai_comment_daily_limit=daily,
-            weekly_hour=min(23, max(0, hour)),
+            ai_comment_daily_limit=_int(config, "ai_comment_daily_limit", 30, 0),
+            weekly_hour=_int(config, "weekly_hour", 10, 0, 23),
+            daily_hour=_int(config, "daily_hour", 23, 0, 23),
+            quiet_hours=parse_quiet_hours(config.get("push_quiet_hours")),
         )

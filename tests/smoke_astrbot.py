@@ -321,7 +321,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     fake_context.get_current_chat_provider_id = get_current_chat_provider_id
     fake_context.llm_generate = llm_generate
 
-    def make_event(text, *, sender, group=False, at=True, temp_group=None, mention=None):
+    def make_event(text, *, sender, group=False, at=True, temp_group=None, mention=None, role=None):
         message = AstrBotMessage()
         message.type = MessageType.GROUP_MESSAGE if group else MessageType.FRIEND_MESSAGE
         session = GROUP if group else sender
@@ -336,7 +336,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
                 components.append(At(qq=mention))
         message.message = components
         message.message_str = text
-        message.raw_message = {}
+        message.raw_message = {"sender": {"user_id": int(sender), "role": role}} if group and role else {}
         if temp_group:
             message.raw_message = {
                 "message_type": "private", "sub_type": "group", "user_id": int(sender), "self_id": int(BOT),
@@ -383,10 +383,10 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     seed_images(plugin.store.path.parent / "assets", PILImage)
     module = type(plugin).__module__
 
-    async def run(text, *, sender=ALICE, group=True, at=True, temp_group=None, mention=None):
+    async def run(text, *, sender=ALICE, group=True, at=True, temp_group=None, mention=None, role=None):
         """走真实的唤醒检查 + 插件分发，返回这次产生的 (会话, 消息链) 列表。"""
         before = len(RecordingEvent.outbox)
-        event = make_event(text, sender=sender, group=group, at=at, temp_group=temp_group, mention=mention)
+        event = make_event(text, sender=sender, group=group, at=at, temp_group=temp_group, mention=mention, role=role)
         await waking.process(event)
         if not event.is_stopped():
             async for _ in dispatch.process(event):
@@ -398,7 +398,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     try:
         metadata = PluginManager._load_plugin_metadata(str(ROOT))
         assert metadata and metadata.name == NAME == main_mod.PLUGIN_NAME
-        assert metadata.author == "iownmmiku" and metadata.version == "0.1.0"
+        assert metadata.author == "iownmmiku" and metadata.version == "0.1.1"
         assert metadata.display_name == "可露希尔的卫戍终端"
         checks.append("真实 PluginManager 读取 metadata.yaml：名称、作者、版本、显示名")
 
@@ -512,6 +512,34 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         _, sent = await run("/卫戍 干员")
         save_png(pngs(sent[0][1])[0], "6-operators.png")
         checks.append("干员图鉴出图")
+
+        # ---- 战绩分析、拿手阵容、名片、百科 ----
+        _, sent = await run("/卫戍 分析")
+        save_png(pngs(sent[0][1])[0], "10-analysis.png")
+        _, sent = await run("/卫戍 分析 单人 7天")
+        assert pngs(sent[0][1])
+        _, sent = await run("/卫戍 分析 乱写")
+        assert "看不懂「乱写」" in texts(sent[0][1])
+        _, sent = await run("/卫戍 阵容")
+        save_png(pngs(sent[0][1])[0], "11-lineup.png")
+        _, sent = await run("/卫戍 名片")
+        save_png(pngs(sent[0][1])[0], "12-card.png")
+        checks.append("战绩分析（可按单人 / 协同、近几天筛）、拿手阵容、博士名片各出一张图；看不懂的参数会提示")
+
+        _, sent = await run("/卫戍 百科 灵巧")
+        save_png(pngs(sent[0][1])[0], "13-wiki-bond.png")
+        _, sent = await run("/卫戍 干员 测试近卫")
+        save_png(pngs(sent[0][1])[0], "14-wiki-char.png")
+        for query in ("/卫戍 装备 长剑", "/卫戍 分队 测试发起人", "/卫戍 盟约 坚守"):
+            _, sent = await run(query)
+            assert pngs(sent[0][1]), query
+        _, sent = await run("/卫戍 百科 测试")
+        assert texts(sent[0][1]).startswith("找到多个：") and "干员「测试近卫」" in texts(sent[0][1])
+        _, sent = await run("/卫戍 百科 不存在的东西")
+        assert "没找到" in texts(sent[0][1])
+        _, sent = await run("/卫戍 百科 灵巧", sender=TEMP)
+        assert pngs(sent[0][1]), "没绑定的人也能查百科"
+        checks.append("卫戍百科：盟约、干员（/卫戍 干员 名字）、装备、分队都能出图；重名时列出候选；没绑定也能查")
         _, sent = await run("/卫戍 对局 99")
         assert texts(sent[0][1]) == "只有 12 局战绩。"
 
@@ -569,6 +597,14 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         checks.append("推送：旧对局不播；两人同局合并成组队战报；同一局不重复；播报文字带三连胜、奖杯新高等高光；"
                       "播报过的局再查看复用点评，不再问模型")
 
+        bob_up = record(52, int(time.time()) + 15, scene="scene-bob52")
+        bob_up["id"], bob_up["trophyBefore"], bob_up["trophyAfter"] = "bob52", 1000, 1100
+        fake.history["100000002"].insert(0, bob_up)
+        await plugin.service.poll_once()
+        label = texts(platform.sent[-1][1])
+        assert len(platform.sent) == 3 and label.endswith("鲍勃 超过 爱丽丝，升到本群奖杯第 1"), label
+        checks.append("群播报写出排名变化：「鲍勃 超过 爱丽丝，升到本群奖杯第 1」")
+
         # ---- 群玩法：排行、对比、周报 ----
         _, sent = await run("/卫戍 排行")
         save_png(pngs(sent[0][1])[0], "7-rank.png")
@@ -593,6 +629,8 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         _, sent = await run("/卫戍 周报")
         save_png(pngs(sent[0][1])[0], "9-weekly.png")
         _, sent = await run("/卫戍 周报 开")
+        assert texts(sent[0][1]) == service_mod.GROUP_ADMIN, "普通群员不能开周报"
+        _, sent = await run("/卫戍 周报 开", role="owner")
         assert "已开启本群周报" in texts(sent[0][1])
         sent_before = len(platform.sent)
         today = datetime.now(timezone(timedelta(hours=8)))
@@ -607,7 +645,43 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         assert pngs(chain)
         await plugin.service.weekly_once(next_monday.timestamp() + 600)
         assert len(platform.sent) == sent_before + 1, "同一周不重复发"
-        checks.append("群周报：指令出图；开启后只在周一到点发上周战况，同一周只发一次")
+        checks.append("群周报：普通群员开不了，群主能开；指令出图；开启后只在周一到点发上周战况，同一周只发一次")
+
+        # ---- 群日报、禁用指令、隐身 ----
+        _, sent = await run("/卫戍 日报")
+        save_png(pngs(sent[0][1])[0], "15-daily.png")
+        _, sent = await run("/卫戍 日报 开", sender=ADMIN)
+        assert "已开启本群日报" in texts(sent[0][1]), "插件管理员在群里也算群管理"
+        sent_before = len(platform.sent)
+        tonight = today.replace(hour=23, minute=30)
+        await plugin.service.daily_once(today.replace(hour=12).timestamp())
+        assert len(platform.sent) == sent_before, "没到点不发日报"
+        await plugin.service.daily_once(tonight.timestamp())
+        assert len(platform.sent) == sent_before + 1 and texts(platform.sent[-1][1]) == "卫戍协议 · 今日群日报"
+        await plugin.service.daily_once(tonight.timestamp() + 600)
+        assert len(platform.sent) == sent_before + 1, "同一天不重复发"
+        checks.append("群日报：指令出图；群管理开启后每天到点发过去 24 小时的战况，同一天只发一次")
+
+        _, sent = await run("/卫戍 禁用 排行 对比", role="admin")
+        assert texts(sent[0][1]).startswith("已在本群关掉：排行、对比")
+        _, sent = await run("/卫戍 排行")
+        assert "本群已关闭「排行」指令" in texts(sent[0][1])
+        _, sent = await run("/卫戍 启用 排行 对比")
+        assert texts(sent[0][1]) == service_mod.GROUP_ADMIN
+        _, sent = await run("/卫戍 启用 排行 对比", role="admin")
+        assert "现在关掉的：无" in texts(sent[0][1])
+        checks.append("群管理能在本群关掉 / 打开指令，关掉后群员发会被告知，普通群员改不了")
+
+        _, sent = await run("/卫戍 隐身 开", sender=BOB)
+        assert "已开启隐身" in texts(sent[0][1])
+        _, sent = await run("/卫戍 对比", mention=BOB)
+        assert "对方还没绑定" in texts(sent[0][1]), "隐身的人不能被对比"
+        _, sent = await run("/卫戍 状态", sender=BOB)
+        assert "隐身开启" in texts(sent[0][1])
+        await run("/卫戍 隐身 关", sender=BOB)
+        _, sent = await run("/卫戍 对比", mention=BOB)
+        assert pngs(sent[0][1])
+        checks.append("隐身：开了之后不能被对比、不进排行和周报；状态里能看到；关掉恢复")
 
         # ---- 机器人聊战绩（模型工具） ----
         summary = await plugin.weishu_record(make_event("我最近卫戍打得怎么样", sender=ALICE, group=True), "")
@@ -644,6 +718,12 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         _, sent = await run("/卫戍 查 爱丽丝", sender=ADMIN, group=False)
         assert texts(sent[0][1]).startswith("爱丽丝#1001 · 共 14 场")
         assert pngs(sent[0][1])
+        _, sent = await run("/卫戍 诊断", sender=ADMIN, group=False)
+        report = texts(sent[0][1])
+        assert report.startswith("可露希尔的卫戍终端 0.1.1 · 诊断") and "绑定 2 人" in report, report
+        assert "森空岛连通：正常" in report and "鲍勃#2002（QQ 20002）" in report and "出错：森空岛凭证已失效" in report, report
+        assert "cred-" not in report, "诊断里不能出现凭证"
+        checks.append("插件管理员私聊 /卫戍 诊断：数量、缓存、连通性、每个账号最近的错误（凭证失效），不含凭证")
         _, sent = await run("/卫戍 用户", sender=ALICE, group=False)
         assert texts(sent[0][1]) == "仅限授权管理员在私聊中使用。"
         _, sent = await run("/卫戍 用户", sender=ADMIN)

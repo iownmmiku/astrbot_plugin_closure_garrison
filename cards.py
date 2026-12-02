@@ -244,8 +244,10 @@ class WeishuCards(WeishuRenderer):
         return _png(img)
 
     # ---------- 群周报 ----------
-    def render_weekly_card(self, rows, awards, players, start: int, end: int, label: str) -> bytes:
-        """rows/awards 来自 analysis.weekly；players: {key: player dict}。"""
+    def render_weekly_card(
+        self, rows, awards, players, start: int, end: int, label: str, title: str = "群周报", span_fmt: str = "%m-%d"
+    ) -> bytes:
+        """rows/awards 来自 analysis.weekly；players: {key: player dict}。群日报和免打扰汇总也用这张卡。"""
         played = [row for row in rows if row.games]
         games = sum(row.games for row in played)
         wins = sum(row.wins for row in played)
@@ -254,12 +256,13 @@ class WeishuCards(WeishuRenderer):
         height = 172 + 24 + 150 + 24 + award_h + 44 + 44 + max(1, len(rows)) * 56 + 20 + 80
         img, draw = self._canvas(width, height)
         first = datetime.fromtimestamp(start, GAME_TIMEZONE)
-        last = datetime.fromtimestamp(end - 1, GAME_TIMEZONE)
-        span = f"{first:%m-%d} ~ {last:%m-%d}"
+        last = datetime.fromtimestamp(end if "%H" in span_fmt else end - 1, GAME_TIMEZONE)
+        span = f"{first.strftime(span_fmt)} ~ {last.strftime(span_fmt)}"
         mood = "thanks" if games else "call"
+        own_lines = {"群日报": "今天辛苦了，各位博士", "免打扰汇总": "休息期间的战况整理好了"}
+        quip = own_lines[title] if games and title in own_lines else emote.line(mood, f"{title}:{start}:{games}")
         self._header(
-            img, draw, f"群周报 · {span} · {self.season_label()}", f"{label}战况", GOLD_HI,
-            mood=mood, quip=emote.line(mood, f"weekly:{start}:{games}"),
+            img, draw, f"{title} · {span} · {self.season_label()}", f"{label}战况", GOLD_HI, mood=mood, quip=quip,
         )
         y = 172 + 24
         draw.rounded_rectangle((40, y, width - 40, y + 150), 14, fill=PANEL, outline=BORDER)
@@ -283,7 +286,7 @@ class WeishuCards(WeishuRenderer):
         y += 150 + 24
 
         if awards:
-            self._section(draw, y, "本周奖项")
+            self._section(draw, y, f"{label}奖项")
             y += 44
             tile_w = (width - 80 - 3 * 14) / 4
             for i, (title, (row, detail)) in enumerate(awards.items()):
@@ -310,7 +313,7 @@ class WeishuCards(WeishuRenderer):
             self._face(img, draw, players.get(row.key, {}), 64, ry + 9, 38)
             draw.text((120, ry + 16), cut(draw, row.name, font(18, True), 380), font=font(18, True), fill=TEXT if row.games else DIM)
             if not row.games:
-                draw.text((520, ry + 17), "本周未出战", font=font(16), fill=DIM)
+                draw.text((520, ry + 17), f"{label}未出战", font=font(16), fill=DIM)
                 continue
             draw.text((520, ry + 16), str(row.games), font=font(18, True), fill=GOLD_HI)
             draw.text((630, ry + 17), f"{row.wins} / {row.games - row.wins}", font=font(17), fill=TEXT)
@@ -346,7 +349,7 @@ class WeishuCards(WeishuRenderer):
         draw.rounded_rectangle((40, y, width - 40, y + 50), 12, fill=PANEL2, outline=BORDER_HI)
         draw.text(
             (64, y + 14),
-            "QQ 临时会话只能用 绑定、解绑、帮助；排行、对比、周报只统计在本群用过 /卫戍 的博士",
+            "QQ 临时会话只能用 绑定、解绑、帮助；排行、对比、周报、日报只统计在本群用过 /卫戍 且没开隐身的博士",
             font=font(15), fill=DIM,
         )
         self._footer(draw, img, height - 62)
