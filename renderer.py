@@ -235,6 +235,7 @@ class WeishuRenderer:
         self.download_deadline = time.monotonic() + 20
         self.images = {}
         self.boss_names = _boss_names()
+        self.prefix = "/"  # 卡片上写的指令前缀，跟着 AstrBot 唤醒词（由 service 设置）
         self.set_resource(resource)
 
     # ---------- 资源映射 ----------

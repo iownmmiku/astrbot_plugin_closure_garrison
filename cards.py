@@ -100,7 +100,7 @@ class WeishuCards(WeishuRenderer):
         y = 172 + 24
         if not entries:
             draw.rounded_rectangle((40, y, width - 40, y + 80), 12, fill=PANEL, outline=BORDER)
-            draw.text((64, y + 26), "本群还没有人绑定后用过 /卫戍 指令", font=font(18), fill=DIM)
+            draw.text((64, y + 26), f"本群还没有人绑定后用过 {self.prefix}卫戍 指令", font=font(18), fill=DIM)
         tile_w = (width - 80 - 2 * 16) / 3
         for i, entry in enumerate(podium):
             x0 = 40 + i * (tile_w + 16)
@@ -134,7 +134,7 @@ class WeishuCards(WeishuRenderer):
                 draw.text((800, ry + 17), pct(s["win_rate"]), font=font(17), fill=TEXT)
                 draw.text((900, ry + 17), str(s["total"]), font=font(17), fill=TEXT)
                 draw.text((1000, ry + 17), str(entry["week"]), font=font(17), fill=TEXT)
-        draw.text((48, height - 92), note or "只统计在本群用过 /卫戍 指令的已绑定博士", font=font(14), fill=DIM)
+        draw.text((48, height - 92), note or f"只统计在本群用过 {self.prefix}卫戍 指令的已绑定博士", font=font(14), fill=DIM)
         self._footer(draw, img, height - 62)
         return _png(img)
 
@@ -331,7 +331,7 @@ class WeishuCards(WeishuRenderer):
         height = 172 + 24 + sum(44 + len(rows) * row_h + 12 + 22 for _, rows in sections) + 70 + 80
         img, draw = self._canvas(width, height)
         self._header(
-            img, draw, "指令一览 · 群里用唤醒词开头（如 /卫戍）或 @机器人", "可露希尔的卫戍终端", GOLD_HI,
+            img, draw, f"指令一览 · 群里用唤醒词开头（如 {self.prefix}卫戍）或 @机器人", "可露希尔的卫戍终端", GOLD_HI,
             mood="noproblem", quip="有什么想看的，跟我说就行",
         )
         y = 172 + 24
@@ -349,7 +349,7 @@ class WeishuCards(WeishuRenderer):
         draw.rounded_rectangle((40, y, width - 40, y + 50), 12, fill=PANEL2, outline=BORDER_HI)
         draw.text(
             (64, y + 14),
-            "QQ 临时会话只能用 绑定、解绑、帮助；排行、对比、周报、日报只统计在本群用过 /卫戍 且没开隐身的博士",
+            f"QQ 临时会话只能用 绑定、解绑、帮助；排行、对比、周报、日报只统计在本群用过 {self.prefix}卫戍 且没开隐身的博士",
             font=font(15), fill=DIM,
         )
         self._footer(draw, img, height - 62)

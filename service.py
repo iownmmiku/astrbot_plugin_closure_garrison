@@ -170,10 +170,12 @@ class WeishuService:
         send: Send,
         allowed: Callable[[Chat], bool],
         commenter: Commenter | None = None,
+        wake_prefix: Callable[[Chat], str] | None = None,
     ):
         self.settings = settings
         self.store = store
-        self.send = send
+        self._send_raw = send
+        self._wake_prefix = wake_prefix
         self.allowed = allowed
         self.commenter = commenter
         self.proxy = settings.weishu_proxy_url
@@ -186,6 +188,26 @@ class WeishuService:
         self._comment_budget: dict[tuple[str, str], int] = {}
         self._health: dict[str, tuple[int, str]] = {}  # uid -> (时间, 最近一次拉取出的错)，拉取成功就清掉
         self._notices: list[tuple[Binding, Chat]] = []  # 待发的凭证失效提醒（免打扰时段先攒着）
+
+    # ---------- 指令前缀 ----------
+    def prefix(self, chat: Chat) -> str:
+        """这个会话的 AstrBot 唤醒词（有多个时取第一个），回复和卡片里的指令按它写；取不到就用 /。"""
+        try:
+            prefix = self._wake_prefix(chat) if self._wake_prefix else "/"
+        except Exception:  # noqa: BLE001 - 取不到配置就按默认的 / 写
+            return "/"
+        return prefix if isinstance(prefix, str) and prefix.strip() else "/"
+
+    @staticmethod
+    def _swap(text: str, prefix: str) -> str:
+        return text.replace("/卫戍", f"{prefix}卫戍") if text and prefix != "/" else text
+
+    def localize(self, chat: Chat, text: str) -> str:
+        """把文字里的 /卫戍 换成这个会话实际的唤醒词，比如唤醒词是 + 时写成 +卫戍。"""
+        return self._swap(text, self.prefix(chat))
+
+    async def send(self, chat: Chat, text: str, png: bytes | None, mention: int | None = None):
+        await self._send_raw(chat, self.localize(chat, text), png, mention=mention)
 
     def start(self):
         if self.poller is None:
@@ -252,7 +274,7 @@ class WeishuService:
         if command == "帮助":
             if args and args[0] in {"文字", "text"}:
                 return HELP, None
-            return await self._help_card()
+            return await self._help_card(chat)
         if command in {"查", "查统计", "用户", "诊断"}:
             if chat.group_id or chat.temporary_group or not self._is_plugin_admin(chat):
                 return "仅限授权管理员在私聊中使用。", None
@@ -520,10 +542,15 @@ class WeishuService:
         resource, season, records, _ = await self._records(b)
         return resource, season, records
 
-    async def _help_card(self):
+    async def _help_card(self, chat: Chat):
         resource = self._resource_cache[1] if self._resource_cache else {}
+        prefix = self.prefix(chat)
+        sections = [
+            (title, [(self._swap(cmd, prefix), self._swap(desc, prefix)) for cmd, desc in rows])
+            for title, rows in HELP_SECTIONS
+        ]
         try:
-            image = await asyncio.to_thread(self._render, "帮助", resource, HELP_SECTIONS)
+            image = await asyncio.to_thread(self._render, "帮助", resource, sections, prefix=prefix)
         except Exception as exc:  # noqa: BLE001 - 帮助卡画不出来就发文字
             logger.warning("卫戍帮助卡渲染失败 (%s)", type(exc).__name__)
             return HELP, None
@@ -549,9 +576,10 @@ class WeishuService:
         player["avatar_url"] = url or None
         return player
 
-    def _render(self, kind, resource, *args, **kwargs):
+    def _render(self, kind, resource, *args, prefix: str = "/", **kwargs):
         with httpx.Client(proxy=self.proxy or None, trust_env=False, timeout=5) as client:
             cards = GarrisonCards(self.store.path.parent / "assets", client, resource, self.settings.show_emote)
+            cards.prefix = prefix  # 卡片上写的指令前缀（帮助卡、排行卡）
             methods = {
                 "查询": cards.render_stats_card,
                 "战绩": cards.render_list_card,
@@ -794,8 +822,9 @@ class WeishuService:
                             "sort": (s["total"] > 0, *sort_key)})
         entries.sort(key=lambda e: e["sort"], reverse=True)
         await self._prefetch(assets.card_urls(resource, players=[e["player"] for e in entries]))
-        note = "只统计在本群用过 /卫戍 指令的已绑定博士" + ("；胜率榜不足 5 局的排在后面" if label == "胜率" else "")
-        image = await asyncio.to_thread(self._render, "排行", resource, entries, label, note)
+        prefix = self.prefix(chat)
+        note = f"只统计在本群用过 {prefix}卫戍 指令的已绑定博士" + ("；胜率榜不足 5 局的排在后面" if label == "胜率" else "")
+        image = await asyncio.to_thread(self._render, "排行", resource, entries, label, note, prefix=prefix)
         return "", image
 
     def _find_member(self, chat: Chat, args: list[str], mentions) -> Binding | None:

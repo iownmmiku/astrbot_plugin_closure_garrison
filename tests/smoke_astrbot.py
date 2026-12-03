@@ -400,7 +400,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     try:
         metadata = PluginManager._load_plugin_metadata(str(ROOT))
         assert metadata and metadata.name == NAME == main_mod.PLUGIN_NAME
-        assert metadata.author == "iownmmiku" and metadata.version == "0.1.3"
+        assert metadata.author == "iownmmiku" and metadata.version == "0.1.4"
         assert metadata.display_name == "可露希尔的卫戍终端"
         checks.append("真实 PluginManager 读取 metadata.yaml：名称、作者、版本、显示名")
 
@@ -452,6 +452,19 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         assert "可露希尔的卫戍终端" in texts(sent[0][1])
         _, sent = await run("/其他指令 卫戍")
         assert sent == []
+
+        # ---- 回复和卡片里的指令跟着 AstrBot 唤醒词写 ----
+        fake_context.get_config = lambda umo=None: {"wake_prefix": ["+"]}
+        _, sent = await run("+卫戍 帮助 文字", at=False)
+        help_text = texts(sent[0][1])
+        assert "+卫戍 排行" in help_text and "/卫戍" not in help_text, help_text
+        _, sent = await run("+卫戍 帮助", at=False)
+        assert texts(sent[0][1]).endswith("看不到图片时发送 +卫戍 帮助 文字。"), texts(sent[0][1])
+        save_png(pngs(sent[0][1])[0], "0-help-plus.png")
+        fake_context.get_config = lambda umo=None: {}
+        _, sent = await run("/卫戍 帮助 文字")
+        assert "/卫戍 排行" in texts(sent[0][1]), "取不到唤醒词时按 / 写"
+        checks.append("回复和帮助卡里的指令跟着 AstrBot 唤醒词写（唤醒词是 + 时写 +卫戍，取不到时写 /卫戍）")
         checks.append("帮助发成官方风格的帮助卡（帮助 文字 发纯文字）；群里用唤醒词（/ 或自定义的 +）开头不用 @，@ 机器人时不带 / 也能用，两样都没有不响应；"
                       "英文别名 help 可用；别的指令不误触发")
 
@@ -734,14 +747,14 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         assert pngs(sent[0][1])
         _, sent = await run("/卫戍 诊断", sender=ADMIN, group=False)
         report = texts(sent[0][1])
-        assert report.startswith("可露希尔的卫戍终端 0.1.3 · 诊断") and "绑定 2 人" in report, report
+        assert report.startswith("可露希尔的卫戍终端 0.1.4 · 诊断") and "绑定 2 人" in report, report
         assert "森空岛连通：正常" in report and "鲍勃#2002（QQ 20002）" in report and "出错：森空岛凭证已失效" in report, report
         assert "cred-" not in report, "诊断里不能出现凭证"
         assert "Boss 名表：" in report or "boss_names.json 没收录的 Boss：" in report, report
         checks.append("插件管理员私聊 /卫戍 诊断：数量、缓存、连通性、每个账号最近的错误（凭证失效）、Boss 名表，不含凭证")
 
         _, sent = await run("/卫戍 诊断", sender=OWNER, group=False)
-        assert texts(sent[0][1]).startswith("可露希尔的卫戍终端 0.1.3 · 诊断"), texts(sent[0][1])
+        assert texts(sent[0][1]).startswith("可露希尔的卫戍终端 0.1.4 · 诊断"), texts(sent[0][1])
         _, sent = await run("/卫戍 诊断", sender=TEMP, group=False)
         assert texts(sent[0][1]) == "仅限授权管理员在私聊中使用。"
         checks.append("AstrBot 管理员不用填 admin_ids 也能私聊 /卫戍 诊断；普通人不行")

@@ -78,7 +78,7 @@ def _tool_chat(event: AstrMessageEvent) -> Chat:
     return Chat(bot_id, user_id)
 
 
-@register(PLUGIN_NAME, "iownmmiku", "可露希尔的卫戍终端", "0.1.3")
+@register(PLUGIN_NAME, "iownmmiku", "可露希尔的卫戍终端", "0.1.4")
 class WeishuPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -88,7 +88,9 @@ class WeishuPlugin(Star):
         )
         self.settings = settings
         self.store = AstrStore(StarTools.get_data_dir(PLUGIN_NAME))
-        self.service = WeishuService(settings, self.store, self._send, self._can_send, self._comment)
+        self.service = WeishuService(
+            settings, self.store, self._send, self._can_send, self._comment, self._wake_prefix
+        )
 
     async def initialize(self):
         self.service.start()
@@ -123,7 +125,7 @@ class WeishuPlugin(Star):
             return "无法识别提问者。"
         if chat.group_id is not None:
             self.store.touch_member(chat.bot_id, chat.group_id, chat.user_id)
-        return await self.service.tool_summary(chat, who)
+        return self.service.localize(chat, await self.service.tool_summary(chat, who))
 
     @filter.custom_filter(WeishuCommandInput, False, priority=1000)
     async def weishu(self, event: AstrMessageEvent):
@@ -152,6 +154,16 @@ class WeishuPlugin(Star):
         finally:
             self.reply.reset(token)
             event.stop_event()
+
+    def _wake_prefix(self, chat: Chat) -> str:
+        """这个会话用的 AstrBot 唤醒词：正在回复的就看这条消息的会话，主动播报看记下的会话；
+        有多个时取第一个，取不到返回空串（service 会退回 /）。"""
+        reply = self.reply.get()
+        umo = reply[1].unified_msg_origin if reply and reply[0] == chat else self.store.route(chat)
+        prefixes = self.context.get_config(umo=umo).get("wake_prefix")
+        if isinstance(prefixes, str):
+            prefixes = [prefixes]
+        return next((p for p in prefixes or () if isinstance(p, str) and p.strip()), "")
 
     def _can_send(self, chat: Chat) -> bool:
         reply = self.reply.get()

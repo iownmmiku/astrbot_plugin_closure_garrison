@@ -665,6 +665,25 @@ def test_expired_credentials_notify_once_in_the_right_place_after_quiet_hours():
     asyncio.run(run())
 
 
+def test_commands_in_replies_and_cards_follow_the_wake_prefix():
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            service, sent = make_service(store)
+            chat = store_mod.Chat(9, 1, 77)
+            assert service.prefix(chat) == "/", "没给唤醒词时按 /"
+            service._wake_prefix = lambda c: "+"
+            assert service.localize(chat, "请先 /卫戍 解绑，再 /卫戍 绑定。") == "请先 +卫戍 解绑，再 +卫戍 绑定。"
+            await service.handle(chat, "帮助 文字")
+            assert "+卫戍 排行" in sent[-1][1] and "/卫戍" not in sent[-1][1]
+            text, image = await service._help_card(chat)
+            assert image[:4] == b"\x89PNG" and "/卫戍" in text, "文字在发出时才换前缀"
+            for broken in (lambda c: "", lambda c: "  ", lambda c: None, lambda c: 1 / 0):
+                service._wake_prefix = broken
+                assert service.prefix(chat) == "/"
+    asyncio.run(run())
+
+
 if __name__ == "__main__":
     tests = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_") and inspect.isfunction(fn)]
     failed = 0
