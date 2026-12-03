@@ -107,6 +107,11 @@ NO_MEMBERS = "本群还没有绑定后用过 /卫戍 指令的博士。"
 # 群管理可以在本群关掉的指令（帮助、绑定、解绑、状态、隐身、禁用 / 启用 不能关）
 DISABLEABLE = ("查询", "战绩", "对局", "分析", "阵容", "干员", "名片", "百科", "排行", "对比", "周报", "日报", "推送", "校准")
 PERSONAL = {"查询", "战绩", "对局", "状态", "推送", "干员", "对比", "校准", "分析", "阵容", "名片"}
+# 日志里只写认得的指令名，别的一律记「其他」（不把用户随手打的字写进日志）
+KNOWN_COMMANDS = (
+    set(DISABLEABLE) | PERSONAL | set(wiki.KIND_WORDS)
+    | {"帮助", "绑定", "解绑", "隐身", "禁用", "启用", "诊断", "查", "查统计", "用户"}
+)
 WIKI_HINT = (
     "发送 /卫戍 百科 名字，比如 /卫戍 百科 灵巧；"
     "也可以写 /卫戍 盟约 名字、/卫戍 干员 名字、/卫戍 装备 名字、/卫戍 分队 名字。"
@@ -125,6 +130,7 @@ Commenter = Callable[[str | None, str, str], Awaitable[str | None]]
 BOSS_NAMES = _boss_names()
 QUERY_REUSE_SECONDS = 30  # 连着发几条查询指令时复用刚拉到的战绩
 KEEP_SEASONS = 2  # 本地存档保留最近几个赛季
+GIVE_UP_SECONDS = 2 * 3600  # 播报 / 免打扰汇总 / 群报告连续发不出去这么久就放弃这一条，不再每轮重新出图重试
 COMMENT_HIGHLIGHT_ONLY = "只点评有高光的对局"
 GROUP_CONCURRENCY = 3  # 群指令同时拉几个人的战绩
 
@@ -188,6 +194,8 @@ class WeishuService:
         self._comment_budget: dict[tuple[str, str], int] = {}
         self._health: dict[str, tuple[int, str]] = {}  # uid -> (时间, 最近一次拉取出的错)，拉取成功就清掉
         self._notices: list[tuple[Binding, Chat]] = []  # 待发的凭证失效提醒（免打扰时段先攒着）
+        self._failing: dict[tuple, float] = {}  # 发不出去的播报 / 报告 -> 第一次失败的时间
+        self._send_errors: dict[str, tuple[int, str, int]] = {}  # 会话 -> (最近一次失败时间, 错误类型, 已放弃几条)
 
     # ---------- 指令前缀 ----------
     def prefix(self, chat: Chat) -> str:
@@ -209,6 +217,31 @@ class WeishuService:
     async def send(self, chat: Chat, text: str, png: bytes | None, mention: int | None = None):
         await self._send_raw(chat, self.localize(chat, text), png, mention=mention)
 
+    # ---------- 主动发送失败 ----------
+    @staticmethod
+    def _where(chat: Chat) -> str:
+        return f"群 {chat.group_id}" if chat.group_id is not None else f"私聊 {chat.user_id}"
+
+    def _send_failed(self, key: tuple, chat: Chat, what: str, exc: Exception) -> bool:
+        """播报、汇总、群报告发不出去（比如机器人被踢出群）时调用：记给 /卫戍 诊断 看；
+        同一条连续失败超过 GIVE_UP_SECONDS 就返回 True，调用方把它记为已发，不再每轮重新出图重试。"""
+        now = time.time()
+        first = self._failing.setdefault(key, now)
+        give_up = now - first >= GIVE_UP_SECONDS
+        where = self._where(chat)
+        dropped = self._send_errors.get(where, (0, "", 0))[2] + (1 if give_up else 0)
+        self._send_errors[where] = (int(now), type(exc).__name__, dropped)
+        if give_up:
+            self._failing.pop(key, None)
+        logger.warning(
+            "卫戍%s%s (%s)", what, "一直发不出去，已放弃这一条" if give_up else "发送失败", type(exc).__name__
+        )
+        return give_up
+
+    def _send_ok(self, key: tuple, chat: Chat) -> None:
+        self._failing.pop(key, None)
+        self._send_errors.pop(self._where(chat), None)
+
     def start(self):
         if self.poller is None:
             self.poller = asyncio.create_task(self._poll_loop())
@@ -227,15 +260,33 @@ class WeishuService:
     async def handle(self, chat: Chat, text: str, mentions: tuple[int, ...] = ()):
         if not self.allowed(chat):
             return
+        started = time.perf_counter()
         parts = text.split()
         command = parts[0].lower() if parts else "帮助"
         command = ALIASES.get(command, command)
+        outcome = "无回复"
         try:
-            reply, image = await self._command(chat, command, parts[1:], mentions)
-        except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
-            reply, image = self._error_text(exc), None
-        if (reply or image) and self.allowed(chat):
-            await self.send(chat, reply, image)
+            try:
+                reply, image = await self._command(chat, command, parts[1:], mentions)
+            except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
+                reply, image = self._error_text(exc), None
+                outcome = f"出错（{type(exc).__name__}）"
+            if (reply or image) and self.allowed(chat):
+                await self.send(chat, reply, image)
+                if outcome == "无回复":
+                    outcome = "出图" if image else "文字"
+        except Exception as exc:
+            outcome = f"回复发送失败（{type(exc).__name__}）"
+            raise
+        finally:
+            # 每条指令一行：指令名、场景、结果、耗时。不记 QQ 号、参数和消息内容
+            logger.info(
+                "卫戍指令 %s · %s · %s · %.0f ms",
+                command if command in KNOWN_COMMANDS else "其他",
+                "群聊" if chat.group_id is not None else "临时会话" if chat.temporary_group else "私聊",
+                outcome,
+                (time.perf_counter() - started) * 1000,
+            )
 
     @staticmethod
     def _classify(exc: Exception) -> str | None:
@@ -908,13 +959,17 @@ class WeishuService:
             chat = Chat(bot_id, 0, group_id)
             if not self.allowed(chat) or command in self.store.disabled_commands(bot_id, group_id):
                 continue
+            key = ("report", kind, bot_id, group_id, period)
             try:
                 image = await make(chat)
                 if image is not None:
                     await self.send(chat, text, image)
                 self.store.mark_report(bot_id, group_id, kind, period)
             except Exception as exc:  # noqa: BLE001 - 一个群失败不影响别的群
-                logger.warning("卫戍%s发送失败 (%s)", command, type(exc).__name__)
+                if self._send_failed(key, chat, command, exc):
+                    self.store.mark_report(bot_id, group_id, kind, period)
+                continue
+            self._send_ok(key, chat)
 
     async def weekly_once(self, now: float | None = None):
         """每周一到点后，给开了周报的群发上周战况。"""
@@ -988,6 +1043,13 @@ class WeishuService:
             f"boss_names.json 没收录的 Boss：{'、'.join(unknown)}（单局卡上显示为「未知 Boss」，新赛季需要补名字）"
             if unknown else "Boss 名表：存档里的 Boss 都认识"
         )
+        if self._send_errors:
+            lines.append(f"最近发不出去的会话（连续失败 {GIVE_UP_SECONDS // 3600} 小时的播报和报告会放弃）：")
+            recent = sorted(self._send_errors.items(), key=lambda item: -item[1][0])
+            for where, (when, reason, dropped) in recent[:10]:
+                lines.append(f"· {where} · {fmt_time(when)} · {reason}" + (f" · 已放弃 {dropped} 条" if dropped else ""))
+        else:
+            lines.append("主动发送：最近没有发不出去的播报和报告")
         if users:
             lines.append("各账号最近一次拉取：")
         for b in users[:30]:
@@ -1252,8 +1314,11 @@ class WeishuService:
             for key, items in entries:
                 self.store.record_delivery(key, [item[0] for item in items], now)
         except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
-            logger.warning("卫戍免打扰汇总发送失败 (%s)", type(exc).__name__)
+            if self._send_failed(("digest", *entries[0][0][:2]), b.destination, "免打扰汇总", exc):
+                for key, items in entries:
+                    self.store.record_delivery(key, [item[0] for item in items], now)
             return 0
+        self._send_ok(("digest", *entries[0][0][:2]), b.destination)
         return 1
 
     async def _deliver(self, key: tuple, items: list) -> int:
@@ -1302,6 +1367,8 @@ class WeishuService:
             await self.send(b.destination, label, image)
             self.store.record_delivery(key, members, int(time.time()))
         except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
-            logger.warning("卫戍播报失败 (%s)", type(exc).__name__)
+            if self._send_failed(key, b.destination, "播报", exc):
+                self.store.record_delivery(key, members, int(time.time()))
             return 0
+        self._send_ok(key, b.destination)
         return 1

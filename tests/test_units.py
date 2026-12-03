@@ -684,6 +684,84 @@ def test_commands_in_replies_and_cards_follow_the_wake_prefix():
     asyncio.run(run())
 
 
+def test_undeliverable_pushes_and_reports_are_given_up_after_a_while():
+    class HistoryClient(FakeClient):
+        async def get_garrison_history(self, cred, uid, season_id):
+            self.history_calls.append(uid)
+            return [rec(1, NOW - 60, trophy=1010)]
+
+    async def run():
+        original_sleep = asyncio.sleep
+        service_mod.asyncio.sleep = lambda *_: original_sleep(0)
+        try:
+            tmp, store = make_store()
+            with tmp:
+                service, _ = make_service(store)
+                service.client = HistoryClient()
+                attempts = []
+
+                async def broken_send(chat, text, image, mention=None):
+                    attempts.append(chat)
+                    raise RuntimeError("找不到卫戍播报会话")
+
+                service._send_raw = broken_send
+                store.save(binding("u", 1, since=NOW - 3600))
+                await service.poll_once()
+                await service.poll_once()
+                assert len(attempts) == 2, "两小时内每轮照常重试"
+                (key,) = [k for k in service._failing if k[0] == 9]
+                service._failing[key] -= service_mod.GIVE_UP_SECONDS + 1  # 假装已经失败了两个多小时
+                await service.poll_once()
+                assert len(attempts) == 3 and store.delivered(key) and key not in service._failing
+                await service.poll_once()
+                assert len(attempts) == 3, "放弃后不再重新出图重试"
+
+                store.set_report(9, 77, "daily", True)
+
+                async def make(chat):
+                    return b"\x89PNG"
+
+                await service._scheduled_reports("daily", "2026-12-03", make, "日报")
+                assert store.report_groups("daily") == [(9, 77, "")], "发不出去先不记为已发"
+                report_key = ("report", "daily", 9, 77, "2026-12-03")
+                service._failing[report_key] -= service_mod.GIVE_UP_SECONDS + 1
+                await service._scheduled_reports("daily", "2026-12-03", make, "日报")
+                assert store.report_groups("daily") == [(9, 77, "2026-12-03")], "失败两小时后记为已发，这期不再重试"
+
+                service._wake_prefix = None
+                report = await service._diagnose(store_mod.Chat(9, 5))
+                assert "最近发不出去的会话" in report and "· 私聊 1 · " in report and "已放弃 1 条" in report, report
+                assert "· 群 77 · " in report, report
+
+                async def good_send(chat, text, image, mention=None):
+                    attempts.append(chat)
+
+                service._send_raw = good_send
+                service._send_ok(("report", "daily", 9, 77, "x"), store_mod.Chat(9, 0, 77))
+                assert "群 77" not in service._send_errors, "这个会话发成功一次就从诊断里去掉"
+        finally:
+            service_mod.asyncio.sleep = original_sleep
+    asyncio.run(run())
+
+
+def test_each_command_logs_one_line_without_ids_or_arguments():
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            service, sent = make_service(store)
+            before = len(STUB_LOGGER.records)
+            await service.handle(store_mod.Chat(9, 12345, 77), "帮助 文字")
+            await service.handle(store_mod.Chat(9, 12345), "查询")
+            await service.handle(store_mod.Chat(9, 12345, 77), "乱打的字 秘密参数")
+            lines = [m for level, m, _ in STUB_LOGGER.records[before:] if level == "info" and m.startswith("卫戍指令")]
+            assert len(lines) == 3, lines
+            assert lines[0].startswith("卫戍指令 帮助 · 群聊 · 文字 · ") and lines[0].endswith(" ms")
+            assert lines[1].startswith("卫戍指令 查询 · 私聊 · 文字 · "), lines[1]
+            assert lines[2].startswith("卫戍指令 其他 · 群聊 · "), lines[2]
+            assert not any("12345" in line or "77" in line.split(" · ")[1] or "秘密" in line for line in lines)
+    asyncio.run(run())
+
+
 if __name__ == "__main__":
     tests = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_") and inspect.isfunction(fn)]
     failed = 0

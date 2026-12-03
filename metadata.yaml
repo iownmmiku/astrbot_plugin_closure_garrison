@@ -9,7 +9,7 @@ desc: >-
   新对局播报会带上连胜、奖杯新高、首次通关等高光和群内排名变化，同局多人合并为组队战报，可设免打扰时段。
   卡片是卫戍协议官方风格，页眉有可露希尔和卫戍专用表情，还能用 AstrBot 的模型写一句点评；
   机器人也能在平常聊天里回答「我最近卫戍打得怎么样」。
-version: 0.1.4
+version: 0.1.5
 author: iownmmiku
 repo: https://github.com/iownmmiku/astrbot_plugin_closure_garrison
 astrbot_version: ">=4.10.0"
