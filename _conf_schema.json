@@ -2,7 +2,14 @@
   "proxy": {
     "type": "string",
     "default": "",
-    "description": "森空岛请求和图片下载代理"
+    "description": "森空岛请求和图片下载代理",
+    "hint": "也用于下载游戏数据"
+  },
+  "gamedata_url": {
+    "type": "string",
+    "default": "https://raw.githubusercontent.com/Kengxxiao/ArknightsGameData/master/zh_CN/gamedata/excel/",
+    "description": "游戏数据地址",
+    "hint": "百科里干员的数值、天赋和卫戍效果来自 ArknightsGameData 的数据表（三张约 40 MB）。第一次查干员时在后台下载，之后换赛季或超过 7 天才重新下载。GitHub 连不上时可以换成镜像地址或填代理；清空则不下载"
   },
   "poll_interval_seconds": {
     "type": "int",

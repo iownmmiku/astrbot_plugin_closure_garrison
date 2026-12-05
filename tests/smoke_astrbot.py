@@ -378,10 +378,19 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     plugin_config = {
         "proxy": "", "poll_interval_seconds": 300, "max_push_per_round": 3,
         "push_enabled_default": False, "qr_timeout_seconds": 100, "admin_ids": f"{ADMIN}，abc",
+        "gamedata_url": "https://gamedata.test/excel/",
     }
     plugin = main_mod.WeishuPlugin(fake_context, plugin_config)
     fake = FakeSkland()
     plugin.service.client = fake
+    # 游戏数据表换成本地编的假表（结构照 ArknightsGameData），不连 GitHub
+    import httpx as _httpx
+
+    sys.path.insert(0, str(ROOT / "tests"))
+    fake_gamedata = importlib.import_module("fake_gamedata")
+    plugin.service.gamedata.transport = fake_gamedata.transport(_httpx, fake_gamedata.tables(
+        season="act3autochess", versions=("V3_1",), char_id="char_a", name="测试近卫", normal=(1, 50), golden=(2, 60),
+    ))
     seed_images(plugin.store.path.parent / "assets", PILImage)
     module = type(plugin).__module__
 
@@ -400,7 +409,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     try:
         metadata = PluginManager._load_plugin_metadata(str(ROOT))
         assert metadata and metadata.name == NAME == main_mod.PLUGIN_NAME
-        assert metadata.author == "iownmmiku" and metadata.version == "0.1.5"
+        assert metadata.author == "iownmmiku" and metadata.version == "0.1.6"
         assert metadata.display_name == "可露希尔的卫戍终端"
         checks.append("真实 PluginManager 读取 metadata.yaml：名称、作者、版本、显示名")
 
@@ -434,6 +443,10 @@ async def run_smoke(isolation: Path, out: Path) -> None:
 
         await plugin.initialize()
         assert plugin.service.poller is not None
+        # 后台轮询启动 15 秒后会真的跑一轮（轮询 + 周报 / 日报检查）；下面都手动调 poll_once 等，
+        # 先把它停掉，免得两轮撞在一起，让播报和报告的断言看运气
+        plugin.service.poller.cancel()
+        await asyncio.gather(plugin.service.poller, return_exceptions=True)
 
         # ---- 群里唤醒词开头或 @ 机器人才响应；两样都没有不响应 ----
         _, sent = await run("卫戍 帮助", at=False)
@@ -548,7 +561,12 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         _, sent = await run("/卫戍 百科 灵巧")
         save_png(pngs(sent[0][1])[0], "13-wiki-bond.png")
         _, sent = await run("/卫戍 干员 测试近卫")
+        assert "正在后台下载" in texts(sent[0][1]) and pngs(sent[0][1]), "第一次查干员：先出卡，游戏数据在后台下载"
+        await plugin.service.gamedata._task
+        _, sent = await run("/卫戍 干员 测试近卫")
+        assert not texts(sent[0][1]).strip(), texts(sent[0][1])
         save_png(pngs(sent[0][1])[0], "14-wiki-char.png")
+        checks.append("百科干员卡：第一次查时在后台下载游戏数据并提示，下好后卡上有卫戍效果、各档数值和天赋")
         for query in ("/卫戍 装备 长剑", "/卫戍 分队 测试发起人", "/卫戍 盟约 坚守"):
             _, sent = await run(query)
             assert pngs(sent[0][1]), query
@@ -747,14 +765,15 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         assert pngs(sent[0][1])
         _, sent = await run("/卫戍 诊断", sender=ADMIN, group=False)
         report = texts(sent[0][1])
-        assert report.startswith("可露希尔的卫戍终端 0.1.5 · 诊断") and "绑定 2 人" in report, report
+        assert report.startswith("可露希尔的卫戍终端 0.1.6 · 诊断") and "绑定 2 人" in report, report
         assert "森空岛连通：正常" in report and "鲍勃#2002（QQ 20002）" in report and "出错：森空岛凭证已失效" in report, report
         assert "cred-" not in report, "诊断里不能出现凭证"
         assert "Boss 名表：" in report or "boss_names.json 没收录的 Boss：" in report, report
+        assert "游戏数据：act3autochess V3_1 · 1 名干员" in report, report
         checks.append("插件管理员私聊 /卫戍 诊断：数量、缓存、连通性、每个账号最近的错误（凭证失效）、Boss 名表，不含凭证")
 
         _, sent = await run("/卫戍 诊断", sender=OWNER, group=False)
-        assert texts(sent[0][1]).startswith("可露希尔的卫戍终端 0.1.5 · 诊断"), texts(sent[0][1])
+        assert texts(sent[0][1]).startswith("可露希尔的卫戍终端 0.1.6 · 诊断"), texts(sent[0][1])
         _, sent = await run("/卫戍 诊断", sender=TEMP, group=False)
         assert texts(sent[0][1]) == "仅限授权管理员在私聊中使用。"
         checks.append("AstrBot 管理员不用填 admin_ids 也能私聊 /卫戍 诊断；普通人不行")

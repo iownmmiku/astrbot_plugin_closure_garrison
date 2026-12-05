@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -50,6 +51,9 @@ settings_mod = importlib.import_module(f"{PKG}.settings")
 skland = importlib.import_module(f"{PKG}.skland")
 renderer = importlib.import_module(f"{PKG}.renderer")
 cards = importlib.import_module(f"{PKG}.cards")
+gamedata = importlib.import_module(f"{PKG}.gamedata")
+sys.path.insert(0, str(ROOT / "tests"))
+fake_gamedata = importlib.import_module("fake_gamedata")
 TZ = analysis.GAME_TIMEZONE
 NOW = int(time.time())
 
@@ -216,7 +220,7 @@ class FakeClient:
 
 
 def make_service(store, **config):
-    settings = settings_mod.AppSettings.from_config({"poll_interval_seconds": 300, **config})
+    settings = settings_mod.AppSettings.from_config({"poll_interval_seconds": 300, "gamedata_url": "", **config})
     sent = []
 
     async def send(chat, text, image, mention=None):
@@ -759,6 +763,115 @@ def test_each_command_logs_one_line_without_ids_or_arguments():
             assert lines[1].startswith("卫戍指令 查询 · 私聊 · 文字 · "), lines[1]
             assert lines[2].startswith("卫戍指令 其他 · 群聊 · "), lines[2]
             assert not any("12345" in line or "77" in line.split(" · ")[1] or "秘密" in line for line in lines)
+    asyncio.run(run())
+
+
+# ---------- 百科：游戏数据（数值、天赋、卫戍效果） ----------
+def test_gamedata_extracts_stats_talents_and_garrison_effects():
+    t = fake_gamedata.tables()
+    data = gamedata.extract(t["activity_table"], t["character_table"], t["battle_equip_table"])
+    assert data["season"] == "act9autochess" and list(data["versions"]) == ["V9_1", "V9_2"], "没给赛季就用最近开的那期"
+    char = data["versions"]["V9_2"]["char_x"]
+    normal, golden = sorted(char["levels"], key=lambda l: l["golden"])
+    assert char["name"] == "测试医疗" and (normal["phase"], normal["level"], golden["phase"], golden["level"]) == (1, 40, 2, 30)
+    assert normal["stats"] == [["生命", "1390"], ["攻击", "278"], ["防御", "89"], ["法抗", "0"], ["阻挡", "1"], ["攻击间隔", "2.85 秒"]]
+    stats = dict(golden["stats"])
+    assert (stats["生命"], stats["攻击"], stats["防御"], stats["法抗"]) == ("1733", "357", "113", "10"), "按等级插值再加 2 级模组"
+    assert golden["module"] and not normal["module"]
+    assert normal["talents"] == [["鼓舞", "攻击力+8%"]], "潜能 4 才有的、还没解锁的、隐藏的都不算"
+    assert golden["talents"] == [["鼓舞", "攻击力+15%，且防御力+5%"]], "2 级模组升级天赋；改召唤物的那条不算"
+    assert normal["effect"] == ["获得时：盟约层数+3", "战斗中：攻击力+5%"] and golden["effect"] == ["战斗中：攻击力+10%"]
+    assert data["versions"]["V9_1"]["char_x"]["levels"][0]["effect"][0] == "获得时：盟约层数+2", "每个版本的效果分开存"
+    assert set(data["versions"]["V9_2"]) == {"char_x"}, "自选干员（没有 charId）跳过"
+    assert gamedata.extract(t["activity_table"], t["character_table"], {}, "act1autochess")["season"] == "act1autochess"
+    assert gamedata.extract(t["activity_table"], t["character_table"], {}, "act5autochess") is None
+    assert gamedata.fill("{-atk:0.0%} {cnt} {missing:0%}", [{"key": "ATK", "value": 0.125}, {"key": "cnt", "value": 3.0}]) \
+        == "-12.5% 3 {missing:0%}"
+
+
+def test_gamedata_rows_follow_skland_traits():
+    t = fake_gamedata.tables()
+    info = gamedata.extract(t["activity_table"], t["character_table"], t["battle_equip_table"])["versions"]["V9_2"]["char_x"]
+    rows = gamedata.rows([{"mergeLevel": 0, "evolvePhase": 1, "level": 40}, {"mergeLevel": 1, "evolvePhase": 2, "level": 60}], info)
+    assert [r["label"] for r in rows] == ["普通", "精锐"]
+    assert rows[0]["stats"] and rows[0]["talents"] and rows[0]["effect"]
+    assert (rows[1]["stats"], rows[1]["talents"], rows[1]["effect"]) == ([], [], ["战斗中：攻击力+10%"]), \
+        "精英阶段或等级对不上时只配卫戍效果"
+    assert [r["label"] for r in gamedata.rows([], info)] == ["普通", "精锐"], "森空岛没给合成等级时用游戏数据的两档"
+    assert gamedata.rows([{"mergeLevel": 0, "evolvePhase": 1, "level": 40}], None)[0]["stats"] == []
+
+
+def test_gamedata_downloads_in_background_caches_and_retries_later():
+    import httpx
+
+    async def run():
+        with tempfile.TemporaryDirectory() as tmp:
+            path, calls = Path(tmp) / "gamedata.json", []
+            gd = gamedata.GameData(path, url="https://mirror.test/excel",
+                                   transport=fake_gamedata.transport(httpx, fake_gamedata.tables(), calls))
+            want = {"seasonId": "act9autochess", "versionId": "V9_1"}
+            assert gd.lookup("char_x", "", want) is None and gd.stale(want)
+            assert gd.ensure(want) and gd.running and not gd.ensure(want), "正在下载时不重复开"
+            assert "正在后台下载" in gd.note(want)
+            await gd._task
+            assert sorted(u.rsplit("/", 1)[-1] for u in calls) == ["activity_table.json", "battle_equip_table.json", "character_table.json"]
+            assert all(u.startswith("https://mirror.test/excel/") for u in calls), calls
+            assert gd.lookup("char_x", "", want)["levels"][0]["effect"][0] == "获得时：盟约层数+2", "按森空岛的版本取"
+            assert gd.lookup("char_x", "", {"seasonId": "act9autochess", "versionId": "V9_9"})["levels"][0]["effect"][0] \
+                == "获得时：盟约层数+3", "版本对不上时用最新的"
+            assert gd.lookup("nope", "测试医疗", want) is not None, "编号对不上时按名字找"
+            assert gd.lookup("char_x", "", {"seasonId": "act8autochess"}) is None
+            assert not gd.stale(want) and gd.note(want) == "" and not gd.ensure(want)
+            assert "act9autochess V9_1/V9_2 · 1 名干员" in gd.status()
+            assert gamedata.GameData(path, url="https://mirror.test/excel").lookup("char_x", "", want), "摘录存在磁盘上，重启后直接用"
+
+            calls.clear()
+            new = {"seasonId": "act10autochess", "versionId": "V10_1"}
+            assert gd.stale(new) and gd.ensure(new)
+            await gd._task
+            assert gd.error is None and "还没有这个赛季" in gd.note(new) and len(calls) == 3
+            assert not gd.ensure(new), "数据表里还没有新赛季：几个小时内不再下载"
+            assert gd.lookup("char_x", "", want) is not None, "旧摘录留着"
+
+            broken = gamedata.GameData(Path(tmp) / "b.json", url="https://mirror.test/excel",
+                                       transport=fake_gamedata.transport(httpx, {}, fail=True))
+            assert broken.ensure()
+            await broken._task
+            assert broken.error[1] == "HTTPStatusError" and "下载失败" in broken.note() and "HTTPStatusError" in broken.status()
+            assert not gamedata.GameData(Path(tmp) / "c.json", url="").ensure(), "地址清空就不下载"
+            assert not list(Path(tmp).glob("gamedata-*")), "下载用的临时目录清理掉了"
+    asyncio.run(run())
+
+
+def test_wiki_char_card_gets_gamedata_after_background_download():
+    import httpx
+    from PIL import Image as PILImage
+
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            service, _ = make_service(store, gamedata_url="https://mirror.test/excel/")
+            service.gamedata.transport = fake_gamedata.transport(httpx, fake_gamedata.tables())
+            resource = {
+                "versionInfo": {"seasonId": "act9autochess", "versionId": "V9_2"},
+                "chars": [{"charId": "char_x", "name": "测试医疗", "shopLevel": 2, "traits": [
+                    {"mergeLevel": 0, "evolvePhase": 1, "level": 40}, {"mergeLevel": 1, "evolvePhase": 2, "level": 30}]}],
+            }
+            service._resource_cache = (time.monotonic(), resource)
+            text, first = await service._command(store_mod.Chat(9, 1, 77), "干员", ["测试医疗"])
+            assert "正在后台下载" in text and first, "第一次先出不带数值的卡"
+            await service.gamedata._task
+            text, second = await service._command(store_mod.Chat(9, 1, 77), "干员", ["测试医疗"])
+            assert text == "" and second
+
+            def height(png):
+                with PILImage.open(BytesIO(png)) as img:
+                    return img.height
+
+            assert height(second) > height(first) + 300, "补上卫戍效果、数值和天赋后卡片变长"
+            report = (await service._command(store_mod.Chat(9, 5, role="admin"), "诊断", []))[0]
+            assert "游戏数据：act9autochess V9_1/V9_2 · 1 名干员" in report, report
+            await service.stop()
     asyncio.run(run())
 
 

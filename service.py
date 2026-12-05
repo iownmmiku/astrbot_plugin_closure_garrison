@@ -14,9 +14,10 @@ import httpx
 import qrcode
 from astrbot.api import logger
 
-from . import analysis, assets, wiki
+from . import analysis, assets, gamedata, wiki
 from .analysis import GAME_TIMEZONE
 from .bonds import core_bonds
+from .gamedata import GameData
 from .insight_cards import GarrisonCards
 from .renderer import _boss_names
 from .settings import AppSettings
@@ -186,6 +187,7 @@ class WeishuService:
         self.commenter = commenter
         self.proxy = settings.weishu_proxy_url
         self.client = SklandClient(self.proxy)
+        self.gamedata = GameData(store.path.parent / "gamedata.json", self.proxy, settings.gamedata_url)
         self.pending: dict[tuple[int, int], asyncio.Task] = {}
         self.poller: asyncio.Task | None = None
         self._resource_cache: tuple[float, dict] | None = None
@@ -255,6 +257,7 @@ class WeishuService:
         await asyncio.gather(*tasks, return_exceptions=True)
         self.pending.clear()
         self.poller = None
+        await self.gamedata.close()
         await self.client.close()
 
     async def handle(self, chat: Chat, text: str, mentions: tuple[int, ...] = ()):
@@ -727,6 +730,7 @@ class WeishuService:
             return f"找到多个：{names}{more}。请写全名，或者在前面加上种类，比如 /卫戍 盟约 名字。", None
         entry = found[0]
         urls = assets.card_urls(resource)
+        rows, note = None, ""
         if entry.kind == "bond":
             members = wiki.bond_members(resource, entry.id)
             urls |= assets.card_urls(resource, char_ids={c.get("charId") for c in members})
@@ -734,11 +738,17 @@ class WeishuService:
         elif entry.kind == "char":
             urls |= assets.card_urls(resource, char_ids={entry.id})
             urls.update(b.get("iconUrl") for b in wiki.char_bonds(resource, entry.data))
+            # 数值、天赋和卫戍效果来自游戏数据表：没有或过期了就在后台下载，这次先出不带它们的卡
+            version = resource.get("versionInfo")
+            self.gamedata.ensure(version)
+            info = self.gamedata.lookup(entry.id, entry.name, version)
+            rows = gamedata.rows(entry.data.get("traits"), info)
+            note = "" if info else self.gamedata.note(version)
         else:
             urls.add(entry.data.get("iconUrl"))
         await self._prefetch({u for u in urls if u})
-        image = await asyncio.to_thread(self._render, "百科", resource, entry)
-        return "", image
+        image = await asyncio.to_thread(self._render, "百科", resource, entry, rows=rows)
+        return note, image
 
     async def _query(
         self,
@@ -1014,6 +1024,7 @@ class WeishuService:
             lines.append(f"赛季资源：{season or '未知赛季'}，{age} 分钟前拉取")
         else:
             lines.append("赛季资源：还没拉取过")
+        lines.append(self.gamedata.status())
         quiet = self.settings.quiet_hours
         running = self.poller is not None and not self.poller.done()
         lines.append(

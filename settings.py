@@ -1,6 +1,9 @@
 import re
 from dataclasses import dataclass
 
+# 百科里干员的数值、天赋和卫戍效果从这里下载（插件设置里能换成镜像，清空就不下载）
+GAMEDATA_URL = "https://raw.githubusercontent.com/Kengxxiao/ArknightsGameData/master/zh_CN/gamedata/excel/"
+
 
 def _int(config, key: str, default: int, low: int, high: int | None = None) -> int:
     try:
@@ -38,6 +41,7 @@ class AppSettings:
     weekly_hour: int = 10
     daily_hour: int = 23
     quiet_hours: tuple[int, int] | None = None
+    gamedata_url: str = ""
 
     @classmethod
     def from_config(cls, config):
@@ -64,4 +68,5 @@ class AppSettings:
             weekly_hour=_int(config, "weekly_hour", 10, 0, 23),
             daily_hour=_int(config, "daily_hour", 23, 0, 23),
             quiet_hours=parse_quiet_hours(config.get("push_quiet_hours")),
+            gamedata_url=str(config.get("gamedata_url", GAMEDATA_URL) or "").strip(),
         )

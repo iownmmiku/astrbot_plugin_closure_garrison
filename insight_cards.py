@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PIL import Image
 
-from . import analysis, emote, wiki
+from . import analysis, emote, gamedata, wiki
 from .bonds import core_bonds
 from .cards import MEDALS, WeishuCards, pct
 from .render_support import wrap_text
@@ -32,6 +32,7 @@ from .renderer import (
 )
 
 TABLE_ROWS = 8  # 分队 / 盟约表最多列几行
+STAT_X = (410, 530, 650, 770, 880, 990)  # 百科「合成等级」表里数值各列的位置
 
 
 def signed_avg(value: float) -> str:
@@ -366,7 +367,42 @@ class GarrisonCards(WeishuCards):
         return _png(img)
 
     # ---------- 卫戍百科 ----------
-    def render_wiki_card(self, entry: wiki.Entry) -> bytes:
+    @staticmethod
+    def _wrap_blocks(measure, blocks, width) -> list[tuple[str, list[tuple[str, str]]]]:
+        """[(标签, [(文字, 种类)])] 按宽度折行；种类 name 是天赋名，其余是正文。"""
+        x0 = 150 if any(label for label, _ in blocks) else 70
+        wrapped = []
+        for label, items in blocks:
+            lines = []
+            for text, kind in items:
+                lines += [(line, kind) for line in wrap_text(measure, text, font(18, kind == "name"), width - 70 - x0)]
+            wrapped.append((label, lines))
+        return wrapped
+
+    @staticmethod
+    def _blocks_height(blocks) -> int:
+        return 36 + sum(len(lines) for _, lines in blocks) * 30 + 16 * max(0, len(blocks) - 1)
+
+    def _draw_blocks(self, draw, y, width, blocks) -> int:
+        """左边一列标签（普通 / 精锐），右边折好行的文字；返回占的高度。"""
+        box_h = self._blocks_height(blocks)
+        draw.rounded_rectangle((40, y, width - 40, y + box_h), 12, fill=PANEL, outline=BORDER)
+        x0 = 150 if any(label for label, _ in blocks) else 70
+        cy = y + 18
+        for i, (label, lines) in enumerate(blocks):
+            if i:
+                draw.line((56, cy + 4, width - 56, cy + 4), fill=DIVIDER)
+                cy += 16
+            if label:
+                draw.text((70, cy), label, font=font(18, True), fill=GOLD_HI)
+            for j, (line, kind) in enumerate(lines):
+                draw.text((x0, cy + j * 30), line, font=font(18, kind == "name"), fill=TEAL if kind == "name" else TEXT)
+            cy += len(lines) * 30
+        return box_h
+
+    def render_wiki_card(self, entry: wiki.Entry, rows: list[dict] | None = None) -> bytes:
+        """rows：干员「合成等级」每一行（gamedata.rows 的结果，带游戏数据里的数值、天赋和卫戍效果）；
+        不给就只用森空岛的精英阶段和等级。"""
         width = 1200
         measure = self._measure()
         body_f = font(18)
@@ -375,12 +411,29 @@ class GarrisonCards(WeishuCards):
         data = entry.data
         members = wiki.bond_members(self.resource, entry.id) if entry.kind == "bond" else []
         own_bonds = wiki.char_bonds(self.resource, data) if entry.kind == "char" else []
-        traits = [t for t in data.get("traits") or () if isinstance(t, dict)] if entry.kind == "char" else []
+        traits = (rows if rows is not None else gamedata.rows(data.get("traits"), None)) if entry.kind == "char" else []
+        stat_labels = next(([label for label, _ in row["stats"]] for row in traits if row["stats"]), [])[:len(STAT_X)]
+        effects = self._wrap_blocks(
+            measure, [(row["label"], [(line, "body") for line in row["effect"]]) for row in traits if row["effect"]], width
+        )
+        with_talents = [row for row in traits if row["talents"]]
+        if with_talents and all(row["talents"] == with_talents[0]["talents"] for row in with_talents):
+            with_talents = [{"label": "", "talents": with_talents[0]["talents"]}]  # 各档天赋一样就只写一遍
+        talents = self._wrap_blocks(
+            measure,
+            [(row["label"], [item for name, desc in row["talents"] for item in ((name, "name"), (desc, "body"))])
+             for row in with_talents],
+            width,
+        )
 
         height = 172 + 24 + 150 + 24
         height += sum(44 + len(lines) * 30 + 36 + 24 for _, lines in sections)
+        if effects:
+            height += 44 + self._blocks_height(effects) + 24
         if traits:
-            height += 44 + 44 + len(traits) * 48 + 8 + 24
+            height += 44 + 44 + len(traits) * 48 + 8 + (34 if stat_labels else 0) + 24
+        if talents:
+            height += 44 + self._blocks_height(talents) + 24
         if own_bonds:
             height += 44 + max(1, self._chip_rows([b.get("name") or "" for b in own_bonds], width - 80)) * 48 + 24
         if members:
@@ -436,21 +489,35 @@ class GarrisonCards(WeishuCards):
             for j, line in enumerate(lines):
                 draw.text((70, y + 18 + j * 30), line, font=body_f, fill=TEXT)
             y += box_h + 24
-        if traits:
-            self._section(draw, y, "合成等级")
+        if effects:
+            self._section(draw, y, "卫戍效果")
             y += 44
-            box_h = 44 + len(traits) * 48 + 8
+            y += self._draw_blocks(draw, y, width, effects) + 24
+        if traits:
+            self._section(draw, y, "合成等级" + (" · 数值" if stat_labels else ""))
+            y += 44
+            box_h = 44 + len(traits) * 48 + 8 + (34 if stat_labels else 0)
             draw.rounded_rectangle((40, y, width - 40, y + box_h), 12, fill=PANEL, outline=BORDER)
-            for label, hx in (("状态", 70), ("精英阶段", 300), ("等级", 500)):
+            columns = (70, 180, 300) if stat_labels else (70, 300, 500)
+            for label, hx in zip(("状态", "精英阶段", "等级", *stat_labels), (*columns, *STAT_X)):
                 draw.text((hx, y + 14), label, font=font(15, True), fill=DIM)
-            for j, trait in enumerate(traits):
+            for j, row in enumerate(traits):
                 ry = y + 44 + j * 48
                 draw.line((56, ry, width - 56, ry), fill=DIVIDER)
-                merge = wiki._number(trait.get("mergeLevel"))
-                draw.text((70, ry + 12), {0: "普通", 1: "精锐"}.get(merge, f"合成 {merge}"), font=font(18, True), fill=GOLD_HI)
-                draw.text((300, ry + 12), f"精英 {trait.get('evolvePhase', '—')}", font=font(17), fill=TEXT)
-                draw.text((500, ry + 12), f"{trait.get('level', '—')} 级", font=font(17), fill=TEXT)
+                draw.text((columns[0], ry + 12), row["label"], font=font(18, True), fill=GOLD_HI)
+                draw.text((columns[1], ry + 12), f"精英 {row['phase']}", font=font(17), fill=TEXT)
+                draw.text((columns[2], ry + 12), f"{row['level']} 级", font=font(17), fill=TEXT)
+                values = dict(row["stats"])
+                for label, hx in zip(stat_labels, STAT_X):
+                    draw.text((hx, ry + 12), values.get(label, "—"), font=font(17, True), fill=TEXT)
+            if stat_labels:
+                note = "数值按这一档的精英阶段和等级计算" + ("，含模组属性" if any(row["module"] for row in traits) else "")
+                draw.text((70, y + box_h - 34), note + "；不含信赖、潜能，以及对局里盟约和装备的加成", font=font(14), fill=DIM)
             y += box_h + 24
+        if talents:
+            self._section(draw, y, "天赋")
+            y += 44
+            y += self._draw_blocks(draw, y, width, talents) + 24
         if own_bonds:
             self._section(draw, y, "所属盟约")
             y += 44
@@ -483,5 +550,6 @@ class GarrisonCards(WeishuCards):
             y += ((len(members) + 5) // 6) * 150 + 24
         if not (sections or traits or own_bonds or members):
             self._empty(draw, y, width, "森空岛的资料里没有这一项的说明文字")
-        self._footer(draw, img, height - 62)
+        uses_gamedata = effects or talents or stat_labels
+        self._footer(draw, img, height - 62, "森空岛 · ArknightsGameData" if uses_gamedata else "森空岛 · 卫戍协议战绩接口")
         return _png(img)

@@ -523,13 +523,13 @@ class WeishuRenderer:
                 fill=DIM,
             )
 
-    def _footer(self, draw, img, y):
+    def _footer(self, draw, img, y, source="森空岛 · 卫戍协议战绩接口"):
         draw.line((40, y, img.width - 40, y), fill=BORDER, width=1)
         brand = "可露希尔的卫戍终端"
         draw.text((48, y + 16), brand, font=font(15, True), fill=GOLD)
         draw.text(
             (48 + text_w(draw, brand, font(15, True)) + 14, y + 16),
-            "数据来源：森空岛 · 卫戍协议战绩接口", font=font(15), fill=DIM,
+            f"数据来源：{source}", font=font(15), fill=DIM,
         )
         draw.text(
             (img.width - 360, y + 16),
