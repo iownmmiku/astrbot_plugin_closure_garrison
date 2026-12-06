@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import os
 import tempfile
+import time
 from io import BytesIO
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from .bonds import equipment_ids
 from .render_support import validate_dimensions
 
 MAX_BYTES = 12 * 1024 * 1024
+CACHE_DAYS = 30  # 图片缓存超过这么多天没用到就删（下次要用时重新下载）
 
 
 def cache_file(cache_dir: Path, url: str) -> Path:
@@ -41,6 +43,35 @@ def save(cache_dir: Path, url: str, body: bytes) -> None:
         os.replace(name, cache_file(cache_dir, url))
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def touch(path: Path) -> None:
+    """渲染用到缓存里的图时记一下（修改时间一天最多改一次），清理时按它判断还用不用。"""
+    try:
+        if time.time() - path.stat().st_mtime > 86400:
+            os.utime(path)
+    except OSError:
+        pass
+
+
+def prune(cache_dir: Path, max_age_days: int = CACHE_DAYS) -> tuple[int, int]:
+    """删掉 max_age_days 天没用到的缓存图，以及写到一半留下、超过一天的临时文件；返回 (张数, 字节数)。"""
+    now = time.time()
+    count = size = 0
+    if not cache_dir.is_dir():
+        return 0, 0
+    for path in cache_dir.iterdir():
+        try:
+            stat = path.stat()
+            if not path.is_file():
+                continue
+            age = now - stat.st_mtime
+            if age > max_age_days * 86400 or (path.name.startswith("tmp") and age > 86400):
+                path.unlink()
+                count, size = count + 1, size + stat.st_size
+        except OSError:
+            continue
+    return count, size
 
 
 def missing(cache_dir: Path, urls) -> list[str]:

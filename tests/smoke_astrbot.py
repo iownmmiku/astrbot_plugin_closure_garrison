@@ -390,6 +390,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     fake_gamedata = importlib.import_module("fake_gamedata")
     plugin.service.gamedata.transport = fake_gamedata.transport(_httpx, fake_gamedata.tables(
         season="act3autochess", versions=("V3_1",), char_id="char_a", name="测试近卫", normal=(1, 50), golden=(2, 60),
+        item="测试长剑", band="测试分队", bond="灵巧",
     ))
     seed_images(plugin.store.path.parent / "assets", PILImage)
     module = type(plugin).__module__
@@ -409,7 +410,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     try:
         metadata = PluginManager._load_plugin_metadata(str(ROOT))
         assert metadata and metadata.name == NAME == main_mod.PLUGIN_NAME
-        assert metadata.author == "iownmmiku" and metadata.version == "0.1.6"
+        assert metadata.author == "iownmmiku" and metadata.version == "0.1.7"
         assert metadata.display_name == "可露希尔的卫戍终端"
         checks.append("真实 PluginManager 读取 metadata.yaml：名称、作者、版本、显示名")
 
@@ -569,7 +570,13 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         checks.append("百科干员卡：第一次查时在后台下载游戏数据并提示，下好后卡上有卫戍效果、各档数值和天赋")
         for query in ("/卫戍 装备 长剑", "/卫戍 分队 测试发起人", "/卫戍 盟约 坚守"):
             _, sent = await run(query)
-            assert pngs(sent[0][1]), query
+            assert pngs(sent[0][1]) and not texts(sent[0][1]).strip(), query
+        _, sent = await run("/卫戍 装备 长剑")
+        save_png(pngs(sent[0][1])[0], "16-wiki-item.png")
+        _, sent = await run("/卫戍 分队 测试发起人")
+        save_png(pngs(sent[0][1])[0], "17-wiki-band.png")
+        checks.append("百科装备、分队卡：森空岛没给说明时用游戏数据补上效果（装备分普通 / 精锐两档）")
+        assert (plugin.store.path.parent / "resource.json").is_file(), "赛季资源存到了磁盘上"
         _, sent = await run("/卫戍 百科 测试")
         assert texts(sent[0][1]).startswith("找到多个：") and "干员「测试近卫」" in texts(sent[0][1])
         _, sent = await run("/卫戍 百科 不存在的东西")
@@ -765,15 +772,19 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         assert pngs(sent[0][1])
         _, sent = await run("/卫戍 诊断", sender=ADMIN, group=False)
         report = texts(sent[0][1])
-        assert report.startswith("可露希尔的卫戍终端 0.1.6 · 诊断") and "绑定 2 人" in report, report
+        assert report.startswith("可露希尔的卫戍终端 0.1.7 · 诊断") and "绑定 2 人" in report, report
         assert "森空岛连通：正常" in report and "鲍勃#2002（QQ 20002）" in report and "出错：森空岛凭证已失效" in report, report
         assert "cred-" not in report, "诊断里不能出现凭证"
         assert "Boss 名表：" in report or "boss_names.json 没收录的 Boss：" in report, report
         assert "游戏数据：act3autochess V3_1 · 1 名干员" in report, report
+        assert "缓存清理：本次启动还没清理过" in report, report
+        assert await plugin.service.cleanup_once() == (0, 0, 0)
+        _, sent = await run("/卫戍 诊断", sender=ADMIN, group=False)
+        assert "缓存清理：" in texts(sent[0][1]) and "0 条旧赛季播报记录" in texts(sent[0][1])
         checks.append("插件管理员私聊 /卫戍 诊断：数量、缓存、连通性、每个账号最近的错误（凭证失效）、Boss 名表，不含凭证")
 
         _, sent = await run("/卫戍 诊断", sender=OWNER, group=False)
-        assert texts(sent[0][1]).startswith("可露希尔的卫戍终端 0.1.6 · 诊断"), texts(sent[0][1])
+        assert texts(sent[0][1]).startswith("可露希尔的卫戍终端 0.1.7 · 诊断"), texts(sent[0][1])
         _, sent = await run("/卫戍 诊断", sender=TEMP, group=False)
         assert texts(sent[0][1]) == "仅限授权管理员在私聊中使用。"
         checks.append("AstrBot 管理员不用填 admin_ids 也能私聊 /卫戍 诊断；普通人不行")

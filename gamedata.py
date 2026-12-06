@@ -1,7 +1,8 @@
-"""卫戍百科用的游戏数据：干员数值、天赋和卫戍协议里的效果。
+"""卫戍百科用的游戏数据：干员数值、天赋和卫戍协议里的效果，以及装备、盟约、分队的说明。
 
 森空岛的赛季资源里干员只有阶数、合成等级（精英阶段和等级）和盟约。数值、天赋和卫戍效果取自公开的
 游戏数据表（Kengxxiao/ArknightsGameData 的 activity_table / character_table / battle_equip_table），
+森空岛没给说明文字的装备、盟约和分队也从 activity_table 里补。
 三张表合计约 40 MB：第一次查干员时在后台下载，算好的摘录存成一个小 JSON；之后赛季变了、
 森空岛的版本在摘录里找不到、或者摘录超过 7 天，才再下载一次。
 """
@@ -28,7 +29,7 @@ TABLES = ("activity_table", "character_table", "battle_equip_table")
 MAX_AGE = 7 * 86400  # 摘录超过这么久就重新下载（赛季中途的平衡调整）
 RETRY_AFTER = 6 * 3600  # 下载失败、或者数据表里还没有森空岛的版本时，过这么久再试
 MAX_BYTES = 64 * 1048576  # 单张表的大小上限
-FORMAT = 1
+FORMAT = 2  # 摘录的格式，改了结构就加一，旧摘录会重新下载
 
 # 干员属性：(character_table 的字段, 模组加成的字段)
 ATTRS = {
@@ -85,9 +86,12 @@ def fill(text, blackboard) -> str:
 
 
 def effect_lines(desc) -> list[str]:
-    """卫戍效果：<获得时>、<战斗中> 这类时机写成「获得时：」，每个时机单独一行。"""
-    text = _TRIGGER.sub(lambda m: f"\0{m[1]}：", str(desc or "").replace("\\n", "\n"))
-    text = wiki.clean(text)
+    """卫戍效果：<获得时>、<在场6名不同【炎】干员> 这类时机和门槛写成「获得时：」，每个单独一行。
+    先去掉富文本标记，门槛里嵌着的 <@…>6</> 才不会把它截断。"""
+    text = wiki._TAG.sub("", str(desc or "").replace("\\n", "\n"))
+    text = _TRIGGER.sub(lambda m: f"\0{m[1]}：", text)
+    # 对局里才定的数（比如定期存折「获得{showtag_value_1}资金」）没法写死
+    text = re.sub(r"\{[^{}]*\}", "若干", wiki.clean(text))
     parts = re.split(r"\0|\n", text)
     return [line for part in parts if (line := part.strip().strip("；;").strip())]
 
@@ -255,6 +259,60 @@ def chess_levels(version: dict) -> dict[str, list[dict]]:
     return found
 
 
+def _effect(version: dict, effect_id) -> dict:
+    found = (version.get("effectInfoDataDict") or {}).get(effect_id) if isinstance(effect_id, str) else None
+    return found if isinstance(found, dict) else {}
+
+
+def item_entries(version: dict) -> dict[str, dict]:
+    """装备：普通 / 精锐两档的效果。ids 是能对上森空岛装备编号的几种写法（商店编号、精锐编号、装置编号）。"""
+    traps = version.get("trapChessDataDict") or {}
+    found = {}
+    for shop in (version.get("trapShopChessDatas") or {}).values():
+        if not isinstance(shop, dict) or not isinstance(shop.get("itemId"), str):
+            continue
+        levels, ids, name = [], [shop["itemId"]], ""
+        for chess_id, golden in ((shop.get("itemId"), False), (shop.get("goldenItemId"), True)):
+            trap = traps.get(chess_id) if isinstance(chess_id, str) else None
+            if not isinstance(trap, dict):
+                continue
+            ids += [x for x in (chess_id, trap.get("charId")) if isinstance(x, str) and x not in ids]
+            effect = _effect(version, trap.get("effectId"))
+            name = name or str(effect.get("effectName") or "")
+            if lines := effect_lines(effect.get("effectDesc")):
+                levels.append({"golden": golden, "effect": lines})
+        if name and levels:
+            found[shop["itemId"]] = {"name": wiki.clean(name), "ids": ids, "levels": levels}
+    return found
+
+
+def bond_entries(version: dict) -> dict[str, dict]:
+    found = {}
+    for bond_id, bond in (version.get("bondInfoDict") or {}).items():
+        if isinstance(bond, dict) and bond.get("name") and (lines := effect_lines(bond.get("desc"))):
+            found[bond_id] = {"name": wiki.clean(bond["name"]), "levels": [{"golden": False, "effect": lines}]}
+    return found
+
+
+def band_entries(version: dict) -> dict[str, dict]:
+    """分队：名字在它的效果（effectInfoDataDict）里；说明第一行的【名字】去掉。"""
+    found = {}
+    for band_id, band in (version.get("bandDataListDict") or {}).items():
+        if not isinstance(band, dict):
+            continue
+        effect = _effect(version, band.get("effectId"))
+        name = wiki.clean(effect.get("effectName") or "")
+        lines = effect_lines(band.get("bandDesc") or effect.get("effectDesc"))
+        if lines and lines[0] in (f"【{name}】", name):
+            lines = lines[1:]
+        if name and lines:
+            found[band_id] = {"name": name, "levels": [{"golden": False, "effect": lines}]}
+    return found
+
+
+KIND_TABLES = {"char": "chars", "item": "items", "bond": "bonds", "band": "bands"}
+
+
 def draft(activity: dict, season: str = "") -> dict | None:
     picked = pick_season(activity, season)
     if picked is None:
@@ -263,13 +321,20 @@ def draft(activity: dict, season: str = "") -> dict | None:
     return {
         "format": FORMAT,
         "season": name,
-        "versions": {v: chess_levels(data) for v, data in versions.items() if isinstance(data, dict)},
+        "versions": {
+            v: {
+                "chars": chess_levels(data), "items": item_entries(data),
+                "bonds": bond_entries(data), "bands": band_entries(data),
+            }
+            for v, data in versions.items() if isinstance(data, dict)
+        },
     }
 
 
 def add_characters(data: dict, characters: dict) -> None:
     """补上名字、这个精英阶段和等级的基础属性、已解锁的天赋。"""
-    for chars in data["versions"].values():
+    for version in data["versions"].values():
+        chars = version["chars"]
         for char_id, levels in list(chars.items()):
             char = characters.get(char_id)
             if not isinstance(char, dict):
@@ -283,8 +348,8 @@ def add_characters(data: dict, characters: dict) -> None:
 
 def add_equips(data: dict, equips: dict) -> None:
     """加上模组的属性和天赋升级，算出卡片上显示的数值。"""
-    for chars in data["versions"].values():
-        for char in chars.values():
+    for version in data["versions"].values():
+        for char in version["chars"].values():
             for level in char["levels"]:
                 equip = equips.get(level.pop("equip", None) or "")
                 equip = equip if isinstance(equip, dict) else None
@@ -306,6 +371,14 @@ def extract(activity: dict, characters: dict, equips: dict, season: str = "") ->
 
 
 # ---------- 卡片用 ----------
+def effect_blocks(info: dict | None) -> list[tuple[str, list[str]]]:
+    """装备、盟约、分队卡上的「效果」：[(普通 / 精锐 / 空, 每行文字)]；两档一样时只写一遍、不带标签。"""
+    levels = [l for l in (info or {}).get("levels") or () if l.get("effect")]
+    if len(levels) > 1 and any(l["effect"] != levels[0]["effect"] for l in levels):
+        return [(merge_label(1 if l.get("golden") else 0), l["effect"]) for l in levels]
+    return [("", levels[0]["effect"])] if levels else []
+
+
 def merge_label(merge: int) -> str:
     return {0: "普通", 1: "精锐"}.get(merge, f"合成 {merge}")
 
@@ -385,18 +458,24 @@ class GameData:
         lowered = {v.lower(): v for v in versions}
         return lowered.get(version.lower()) or versions[-1]
 
-    def lookup(self, char_id: str, name: str = "", version_info=None) -> dict | None:
-        """一名干员的游戏数据（森空岛的赛季在摘录里时才有）。版本对不上时用摘录里最新的版本。"""
+    def find(self, kind: str, entry_id: str, names=(), version_info=None) -> dict | None:
+        """一个干员 / 装备 / 盟约 / 分队（kind 是 wiki 的种类）的游戏数据：先按编号找，再按名字找。
+        森空岛的赛季在摘录里时才有；版本对不上时用摘录里最新的版本。"""
         data = self.data()
         season, version = self._want(version_info)
         if data is None or (season and data.get("season") != season):
             return None
-        picked = self._version(data, version)
-        chars = data["versions"].get(picked) or {}
-        found = chars.get(char_id)
-        if found is None and name:
-            found = next((c for c in chars.values() if c.get("name") == name), None)
+        table = (data["versions"].get(self._version(data, version)) or {}).get(KIND_TABLES.get(kind, ""))
+        if not isinstance(table, dict):
+            return None
+        found = table.get(entry_id) or next((e for e in table.values() if entry_id in (e.get("ids") or ())), None)
+        wanted = {n for n in names if n}
+        if found is None and wanted:
+            found = next((e for e in table.values() if e.get("name") in wanted), None)
         return found if isinstance(found, dict) else None
+
+    def lookup(self, char_id: str, name: str = "", version_info=None) -> dict | None:
+        return self.find("char", char_id, (name,), version_info)
 
     def stale(self, version_info=None) -> bool:
         data = self.data()
@@ -432,7 +511,7 @@ class GameData:
                 logger.info("卫戍游戏数据里还没有赛季 %s", season or "（最新）")
                 return False
             self._data, self._loaded = data, True
-            count = len(next(reversed(data["versions"].values()), {}))
+            count = len(next(reversed(data["versions"].values()), {}).get("chars") or {})
             logger.info(
                 "卫戍游戏数据已更新：%s %s · %d 名干员 · %.0f 秒",
                 data["season"], "/".join(data["versions"]), count, time.perf_counter() - started,
@@ -490,18 +569,18 @@ class GameData:
             raise
         return data
 
-    def note(self, version_info=None) -> str:
-        """查干员时拿不到游戏数据的原因（给用户看）；摘录里有这个赛季、只是没有这名干员时返回空串。"""
+    def note(self, version_info=None, what: str = "干员的数值、天赋和卫戍效果") -> str:
+        """查百科时拿不到游戏数据的原因（给用户看）；摘录里有这个赛季、只是没有这一项时返回空串。"""
         if not self.enabled:
             return ""
         data, (season, _) = self.data(), self._want(version_info)
         if data is not None and (not season or data.get("season") == season):
             return ""
         if self.running:
-            return "干员的数值、天赋和卫戍效果要用的游戏数据正在后台下载，过一两分钟再查就有了。"
+            return f"{what}要用的游戏数据正在后台下载，过一两分钟再查就有了。"
         if self.error:
-            return "干员的数值、天赋和卫戍效果要用的游戏数据下载失败了，过几个小时会自动重试。"
-        return "游戏数据里还没有这个赛季的卫戍协议，数据表更新后会自动补上数值、天赋和卫戍效果。"
+            return f"{what}要用的游戏数据下载失败了，过几个小时会自动重试。"
+        return f"游戏数据里还没有这个赛季的卫戍协议，数据表更新后会自动补上{what}。"
 
     def status(self) -> str:
         """给 /卫戍 诊断 看的一行。"""
@@ -511,7 +590,7 @@ class GameData:
         parts = []
         if data is not None:
             days = (time.time() - number(data.get("fetched"))) / 86400
-            count = len(next(reversed(data["versions"].values()), {}))
+            count = len(next(reversed(data["versions"].values()), {}).get("chars") or {})
             parts.append(f"{data.get('season')} {'/'.join(data['versions'])} · {count} 名干员 · {days:.1f} 天前下载")
         else:
             parts.append("还没下载（第一次查干员时下载）")

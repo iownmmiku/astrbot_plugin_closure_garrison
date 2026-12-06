@@ -47,8 +47,21 @@ def chess(golden, phase, level, equip_level, desc):
             "desc": desc}
 
 
-def version(char_id, normal=(1, 40), golden=(2, 30), gain="+2"):
+def version(char_id, normal=(1, 40), golden=(2, 30), gain="+2", item="测试长剑", band="测试分队", bond="迅捷"):
     return {
+        "trapShopChessDatas": {"shop_item": {"itemId": "chess_item_x_a", "goldenItemId": "chess_item_x_b", "itemType": "EQUIP"}},
+        "trapChessDataDict": {
+            "chess_item_x_a": {"charId": "trap_x", "isGolden": False, "effectId": "eff_x"},
+            "chess_item_x_b": {"charId": "trap_x", "isGolden": True, "effectId": "eff_gx"},
+        },
+        "effectInfoDataDict": {
+            "eff_x": {"effectName": item, "effectDesc": "攻击力<@ba.vup>+10%</>"},
+            "eff_gx": {"effectName": item, "effectDesc": "攻击力<@ba.vup>+20%</>，卖掉时获得{showtag_value_1}资金"},
+            "eff_band": {"effectName": band, "effectDesc": "不该用到"},
+        },
+        # 盟约说明里是真的换行；分队说明里是字面上的 \n（数据表里就是这样）
+        "bondInfoDict": {"bond_x": {"name": bond, "desc": f"【{bond}】干员攻击速度提升\n<在场<@autochess.dgreen>3</>名【{bond}】干员>生命提升"}},
+        "bandDataListDict": {"band_x": {"effectId": "eff_band", "bandDesc": f"【{band}】\\n<@autochess.dgreen>被动效果</>：初始资金+3"}},
         "charShopChessDatas": {
             "shop_1": {"charId": char_id, "chessId": "c_a", "goldenChessId": "c_b", "defaultUniEquipId": "eq_x"},
             "shop_diy": {"charId": None, "chessId": "c_diy", "goldenChessId": None},

@@ -370,6 +370,7 @@ class WeishuRenderer:
         try:
             if path.exists():
                 image = _decoded(str(path), path.stat().st_mtime_ns)
+                assets.touch(path)
             elif time.monotonic() < self.download_deadline:
                 # 兜底：预取漏掉的图在这里逐张下载
                 with self.client.stream("GET", url) as response:

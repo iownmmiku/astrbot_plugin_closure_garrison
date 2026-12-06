@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import os
 import re
+import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
@@ -131,6 +135,8 @@ Commenter = Callable[[str | None, str, str], Awaitable[str | None]]
 BOSS_NAMES = _boss_names()
 QUERY_REUSE_SECONDS = 30  # 连着发几条查询指令时复用刚拉到的战绩
 KEEP_SEASONS = 2  # 本地存档保留最近几个赛季
+CLEANUP_SECONDS = 86400  # 图片缓存和旧播报记录每天清理一次（插件启动后第一轮轮询时先清一次）
+RESOURCE_TTL = 600  # 赛季资源对所有人一样，这么久内不重复向森空岛要
 GIVE_UP_SECONDS = 2 * 3600  # 播报 / 免打扰汇总 / 群报告连续发不出去这么久就放弃这一条，不再每轮重新出图重试
 COMMENT_HIGHLIGHT_ONLY = "只点评有高光的对局"
 GROUP_CONCURRENCY = 3  # 群指令同时拉几个人的战绩
@@ -191,6 +197,11 @@ class WeishuService:
         self.pending: dict[tuple[int, int], asyncio.Task] = {}
         self.poller: asyncio.Task | None = None
         self._resource_cache: tuple[float, dict] | None = None
+        # 赛季资源也存一份在磁盘上：重启后不用先等森空岛，凭证都失效时百科和帮助卡也能用
+        self._resource_file = store.path.parent / "resource.json"
+        self._disk_resource: tuple[float, dict] | None = None  # (保存时间, 资源)
+        self._disk_loaded = False
+        self._resource_digest = ""
         self._resource_lock = asyncio.Lock()
         self._locks: dict[str, asyncio.Lock] = {}
         self._comment_budget: dict[tuple[str, str], int] = {}
@@ -198,6 +209,7 @@ class WeishuService:
         self._notices: list[tuple[Binding, Chat]] = []  # 待发的凭证失效提醒（免打扰时段先攒着）
         self._failing: dict[tuple, float] = {}  # 发不出去的播报 / 报告 -> 第一次失败的时间
         self._send_errors: dict[str, tuple[int, str, int]] = {}  # 会话 -> (最近一次失败时间, 错误类型, 已放弃几条)
+        self._last_cleanup: tuple[int, int, int, int] | None = None  # (时间, 删掉的图片张数, 字节数, 播报记录条数)
 
     # ---------- 指令前缀 ----------
     def prefix(self, chat: Chat) -> str:
@@ -542,14 +554,63 @@ class WeishuService:
 
     # ---------- 数据 ----------
     async def _resource(self, b: Binding) -> dict:
-        """赛季资源（干员、装备、盟约、背景图）对所有人一样，缓存 10 分钟。"""
+        """赛季资源（干员、装备、盟约、背景图）对所有人一样，缓存 RESOURCE_TTL 秒；
+        刚重启时磁盘上那份够新就直接用。"""
         async with self._resource_lock:
             now = time.monotonic()
-            if self._resource_cache and now - self._resource_cache[0] < 600:
+            if self._resource_cache and now - self._resource_cache[0] < RESOURCE_TTL:
                 return self._resource_cache[1]
+            stored = self._stored_resource() if self._resource_cache is None else None
+            if stored and 0 <= time.time() - stored[0] < RESOURCE_TTL:
+                self._resource_cache = (now - (time.time() - stored[0]), stored[1])
+                return stored[1]
             resource = await self.client.get_garrison_resource(b.cred, b.uid)
             self._resource_cache = (time.monotonic(), resource)
+            if (resource.get("versionInfo") or {}).get("seasonId"):
+                await asyncio.to_thread(self._save_resource, resource)
             return resource
+
+    def _stored_resource(self) -> tuple[float, dict] | None:
+        """磁盘上的赛季资源：(保存时间, 资源)，没有或读不了是 None。"""
+        if not self._disk_loaded:
+            self._disk_loaded = True
+            try:
+                raw = self._resource_file.read_text(encoding="utf-8")
+                resource = json.loads(raw)
+                if isinstance(resource, dict) and (resource.get("versionInfo") or {}).get("seasonId"):
+                    self._disk_resource = (self._resource_file.stat().st_mtime, resource)
+                    self._resource_digest = hashlib.sha256(raw.encode()).hexdigest()
+            except (OSError, ValueError):
+                self._disk_resource = None
+        return self._disk_resource
+
+    def _save_resource(self, resource: dict) -> None:
+        """存到磁盘；内容和上次一样就只更新修改时间（它就是保存时间）。"""
+        self._stored_resource()
+        raw = json.dumps(resource, ensure_ascii=False, separators=(",", ":"))
+        digest = hashlib.sha256(raw.encode()).hexdigest()
+        try:
+            if digest == self._resource_digest and self._resource_file.exists():
+                os.utime(self._resource_file)
+            else:
+                fd, name = tempfile.mkstemp(dir=self._resource_file.parent, suffix=".json")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as out:
+                        out.write(raw)
+                    os.replace(name, self._resource_file)
+                finally:
+                    Path(name).unlink(missing_ok=True)
+                self._resource_digest = digest
+            self._disk_resource = (time.time(), resource)
+        except OSError as exc:
+            logger.info("卫戍赛季资源存盘失败 (%s)", type(exc).__name__)
+
+    def _cached_resource(self) -> dict:
+        """手上最新的一份赛季资源（不联网）：内存里的，没有就用磁盘上的，都没有是空字典。"""
+        if self._resource_cache:
+            return self._resource_cache[1]
+        stored = self._stored_resource()
+        return stored[1] if stored else {}
 
     async def _records(self, b: Binding, max_age: int = 0):
         """max_age 秒内拉过就直接用存档；同一个角色同时只拉一次，后到的请求等前一次的结果。
@@ -575,13 +636,19 @@ class WeishuService:
             return resource, season, self.store.archived(b.uid, season), True
 
     async def _any_resource(self, chat: Chat) -> dict | None:
-        """查百科用的赛季资源：缓存还新就直接用；否则借提问者（没绑定就借任意一位已绑定博士）的凭证拉一次。"""
-        if self._resource_cache and time.monotonic() - self._resource_cache[0] < 600:
+        """查百科用的赛季资源：缓存还新就直接用；否则借提问者（没绑定就借任意一位已绑定博士）的凭证拉一次。
+        没人绑定、或者拉不下来（凭证失效、森空岛连不上）时用手上旧的那份（内存或磁盘），连旧的都没有才报错。"""
+        if self._resource_cache and time.monotonic() - self._resource_cache[0] < RESOURCE_TTL:
             return self._resource_cache[1]
         donor = self.store.get(chat) or next(iter(self.store.list_users(chat.bot_id)), None)
         if donor is None:
-            return self._resource_cache[1] if self._resource_cache else None
-        return await self._resource(donor)
+            return self._cached_resource() or None
+        try:
+            return await self._resource(donor)
+        except Exception:
+            if fallback := self._cached_resource():
+                return fallback
+            raise
 
     @staticmethod
     def _core(resource: dict):
@@ -597,7 +664,7 @@ class WeishuService:
         return resource, season, records
 
     async def _help_card(self, chat: Chat):
-        resource = self._resource_cache[1] if self._resource_cache else {}
+        resource = self._cached_resource()
         prefix = self.prefix(chat)
         sections = [
             (title, [(self._swap(cmd, prefix), self._swap(desc, prefix)) for cmd, desc in rows])
@@ -730,7 +797,8 @@ class WeishuService:
             return f"找到多个：{names}{more}。请写全名，或者在前面加上种类，比如 /卫戍 盟约 名字。", None
         entry = found[0]
         urls = assets.card_urls(resource)
-        rows, note = None, ""
+        rows, effects, note = None, None, ""
+        version = resource.get("versionInfo")
         if entry.kind == "bond":
             members = wiki.bond_members(resource, entry.id)
             urls |= assets.card_urls(resource, char_ids={c.get("charId") for c in members})
@@ -739,15 +807,21 @@ class WeishuService:
             urls |= assets.card_urls(resource, char_ids={entry.id})
             urls.update(b.get("iconUrl") for b in wiki.char_bonds(resource, entry.data))
             # 数值、天赋和卫戍效果来自游戏数据表：没有或过期了就在后台下载，这次先出不带它们的卡
-            version = resource.get("versionInfo")
             self.gamedata.ensure(version)
             info = self.gamedata.lookup(entry.id, entry.name, version)
             rows = gamedata.rows(entry.data.get("traits"), info)
             note = "" if info else self.gamedata.note(version)
         else:
             urls.add(entry.data.get("iconUrl"))
+        if entry.kind != "char" and not wiki.texts(entry.data):
+            # 森空岛没给说明文字的装备、盟约、分队，用游戏数据里的效果补上
+            self.gamedata.ensure(version)
+            names = (entry.name, entry.data.get("name"), entry.data.get("initiatorName"))
+            info = self.gamedata.find(entry.kind, entry.id, names, version)
+            effects = gamedata.effect_blocks(info)
+            note = "" if info else self.gamedata.note(version, f"{wiki.KINDS[entry.kind]}的效果说明")
         await self._prefetch({u for u in urls if u})
-        image = await asyncio.to_thread(self._render, "百科", resource, entry, rows=rows)
+        image = await asyncio.to_thread(self._render, "百科", resource, entry, rows=rows, effects=effects)
         return note, image
 
     async def _query(
@@ -981,6 +1055,23 @@ class WeishuService:
                 continue
             self._send_ok(key, chat)
 
+    async def cleanup_once(self, now: float | None = None) -> tuple[int, int, int] | None:
+        """每天一次：删掉 assets.CACHE_DAYS 天没用到的图片缓存和旧赛季的播报记录。
+        返回 (图片张数, 字节数, 播报记录条数)；离上次不到一天返回 None。"""
+        now = now or time.time()
+        if self._last_cleanup and now - self._last_cleanup[0] < CLEANUP_SECONDS:
+            return None
+        images, size = await asyncio.to_thread(assets.prune, self.store.path.parent / "assets", assets.CACHE_DAYS)
+        season = (self._cached_resource().get("versionInfo") or {}).get("seasonId") or ""
+        deliveries = self.store.prune_deliveries(season)
+        self._last_cleanup = (int(now), images, size, deliveries)
+        if images or deliveries:
+            logger.info(
+                "卫戍清理：删了 %d 张 %d 天没用到的图片缓存（%.1f MB）、%d 条旧赛季的播报记录",
+                images, assets.CACHE_DAYS, size / 1048576, deliveries,
+            )
+        return images, size, deliveries
+
     async def weekly_once(self, now: float | None = None):
         """每周一到点后，给开了周报的群发上周战况。"""
         moment = datetime.fromtimestamp(now or time.time(), GAME_TIMEZONE)
@@ -1017,11 +1108,23 @@ class WeishuService:
             f"本地存档 {counts['matches']} 局 · 点评 {counts['comments']} 条 · "
             f"数据库 {self.store.path.stat().st_size / 1048576:.1f} MB · 图片缓存 {len(files)} 张 / {cache_mb:.1f} MB",
         ]
+        if self._last_cleanup:
+            when, images, size, deliveries = self._last_cleanup
+            lines.append(
+                f"缓存清理：{fmt_time(when)} · 删了 {images} 张 {assets.CACHE_DAYS} 天没用到的图片（{size / 1048576:.1f} MB）、"
+                f"{deliveries} 条旧赛季播报记录 · 每天一次"
+            )
+        else:
+            lines.append("缓存清理：本次启动还没清理过（启动后第一轮轮询时清理，之后每天一次）")
         season = ""
+        stored = self._stored_resource()
         if self._resource_cache:
             season = (self._resource_cache[1].get("versionInfo") or {}).get("seasonId") or ""
             age = int(time.monotonic() - self._resource_cache[0]) // 60
-            lines.append(f"赛季资源：{season or '未知赛季'}，{age} 分钟前拉取")
+            lines.append(f"赛季资源：{season or '未知赛季'}，{age} 分钟前拉取" + ("，磁盘上也存了一份" if stored else ""))
+        elif stored:
+            season = (stored[1].get("versionInfo") or {}).get("seasonId") or ""
+            lines.append(f"赛季资源：本次启动还没拉取，用磁盘上存的 {season}（{fmt_time(int(stored[0]))} 保存）")
         else:
             lines.append("赛季资源：还没拉取过")
         lines.append(self.gamedata.status())
@@ -1135,6 +1238,10 @@ class WeishuService:
                     await check()
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("卫戍群报告检查失败 (%s)", type(exc).__name__)
+            try:
+                await self.cleanup_once()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("卫戍清理失败 (%s)", type(exc).__name__)
             await asyncio.sleep(self.settings.weishu_poll_seconds)
 
     def _current(self, b: Binding) -> bool:
@@ -1149,8 +1256,7 @@ class WeishuService:
     def _poll_due(self, b: Binding, now: float) -> bool:
         """越久没打的人越少去拉；最近在打的人每轮都拉。"""
         base = self.settings.weishu_poll_seconds
-        season = ((self._resource_cache[1].get("versionInfo") or {}).get("seasonId") if self._resource_cache else "")
-        season = season or b.season
+        season = (self._cached_resource().get("versionInfo") or {}).get("seasonId") or b.season
         if not season:
             return True
         interval = analysis.poll_interval(now, self.store.latest_end(b.uid, season), b.since, base)

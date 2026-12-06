@@ -11,6 +11,7 @@ import asyncio
 import dataclasses
 import importlib
 import inspect
+import os
 import sys
 import tempfile
 import time
@@ -771,7 +772,7 @@ def test_gamedata_extracts_stats_talents_and_garrison_effects():
     t = fake_gamedata.tables()
     data = gamedata.extract(t["activity_table"], t["character_table"], t["battle_equip_table"])
     assert data["season"] == "act9autochess" and list(data["versions"]) == ["V9_1", "V9_2"], "没给赛季就用最近开的那期"
-    char = data["versions"]["V9_2"]["char_x"]
+    char = data["versions"]["V9_2"]["chars"]["char_x"]
     normal, golden = sorted(char["levels"], key=lambda l: l["golden"])
     assert char["name"] == "测试医疗" and (normal["phase"], normal["level"], golden["phase"], golden["level"]) == (1, 40, 2, 30)
     assert normal["stats"] == [["生命", "1390"], ["攻击", "278"], ["防御", "89"], ["法抗", "0"], ["阻挡", "1"], ["攻击间隔", "2.85 秒"]]
@@ -781,8 +782,8 @@ def test_gamedata_extracts_stats_talents_and_garrison_effects():
     assert normal["talents"] == [["鼓舞", "攻击力+8%"]], "潜能 4 才有的、还没解锁的、隐藏的都不算"
     assert golden["talents"] == [["鼓舞", "攻击力+15%，且防御力+5%"]], "2 级模组升级天赋；改召唤物的那条不算"
     assert normal["effect"] == ["获得时：盟约层数+3", "战斗中：攻击力+5%"] and golden["effect"] == ["战斗中：攻击力+10%"]
-    assert data["versions"]["V9_1"]["char_x"]["levels"][0]["effect"][0] == "获得时：盟约层数+2", "每个版本的效果分开存"
-    assert set(data["versions"]["V9_2"]) == {"char_x"}, "自选干员（没有 charId）跳过"
+    assert data["versions"]["V9_1"]["chars"]["char_x"]["levels"][0]["effect"][0] == "获得时：盟约层数+2", "每个版本的效果分开存"
+    assert set(data["versions"]["V9_2"]["chars"]) == {"char_x"}, "自选干员（没有 charId）跳过"
     assert gamedata.extract(t["activity_table"], t["character_table"], {}, "act1autochess")["season"] == "act1autochess"
     assert gamedata.extract(t["activity_table"], t["character_table"], {}, "act5autochess") is None
     assert gamedata.fill("{-atk:0.0%} {cnt} {missing:0%}", [{"key": "ATK", "value": 0.125}, {"key": "cnt", "value": 3.0}]) \
@@ -791,7 +792,7 @@ def test_gamedata_extracts_stats_talents_and_garrison_effects():
 
 def test_gamedata_rows_follow_skland_traits():
     t = fake_gamedata.tables()
-    info = gamedata.extract(t["activity_table"], t["character_table"], t["battle_equip_table"])["versions"]["V9_2"]["char_x"]
+    info = gamedata.extract(t["activity_table"], t["character_table"], t["battle_equip_table"])["versions"]["V9_2"]["chars"]["char_x"]
     rows = gamedata.rows([{"mergeLevel": 0, "evolvePhase": 1, "level": 40}, {"mergeLevel": 1, "evolvePhase": 2, "level": 60}], info)
     assert [r["label"] for r in rows] == ["普通", "精锐"]
     assert rows[0]["stats"] and rows[0]["talents"] and rows[0]["effect"]
@@ -872,6 +873,153 @@ def test_wiki_char_card_gets_gamedata_after_background_download():
             report = (await service._command(store_mod.Chat(9, 5, role="admin"), "诊断", []))[0]
             assert "游戏数据：act9autochess V9_1/V9_2 · 1 名干员" in report, report
             await service.stop()
+    asyncio.run(run())
+
+
+def test_gamedata_fills_items_bonds_and_bands():
+    t = fake_gamedata.tables()
+    data = gamedata.extract(t["activity_table"], t["character_table"], t["battle_equip_table"])
+    v = data["versions"]["V9_2"]
+    item = v["items"]["chess_item_x_a"]
+    assert item["name"] == "测试长剑" and set(item["ids"]) == {"chess_item_x_a", "chess_item_x_b", "trap_x"}
+    assert gamedata.effect_blocks(item) == [("普通", ["攻击力+10%"]), ("精锐", ["攻击力+20%，卖掉时获得若干资金"])], \
+        "对局里才定的数写成「若干」"
+    assert gamedata.effect_blocks(v["bonds"]["bond_x"]) == [("", ["【迅捷】干员攻击速度提升", "在场3名【迅捷】干员：生命提升"])], \
+        "门槛里嵌着富文本也能整段认出来"
+    assert gamedata.effect_blocks(v["bands"]["band_x"]) == [("", ["被动效果：初始资金+3"])], "分队说明开头的【名字】去掉"
+    same = {"levels": [{"golden": False, "effect": ["a"]}, {"golden": True, "effect": ["a"]}]}
+    assert gamedata.effect_blocks(same) == [("", ["a"])] and gamedata.effect_blocks(None) == [], "两档一样只写一遍"
+
+    gd = gamedata.GameData(Path("unused.json"), url="x")
+    gd._data, gd._loaded = data, True
+    want = {"seasonId": "act9autochess", "versionId": "V9_2"}
+    assert gd.find("item", "trap_x", (), want)["name"] == "测试长剑", "森空岛用装置编号也能对上"
+    assert gd.find("item", "item_1", ("测试长剑",), want) is not None, "编号对不上时按名字找"
+    assert gd.find("band", "s1", ("可露希尔", "测试分队"), want) is not None
+    assert gd.find("bond", "bond_x", (), want)["name"] == "迅捷"
+    assert gd.find("item", "nope", ("没有这件",), want) is None
+
+
+def test_wiki_items_bands_and_bonds_use_gamedata_only_without_skland_text():
+    import httpx
+
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            service, _ = make_service(store, gamedata_url="https://mirror.test/excel/")
+            service.gamedata.transport = fake_gamedata.transport(httpx, fake_gamedata.tables())
+            service._resource_cache = (time.monotonic(), {
+                "versionInfo": {"seasonId": "act9autochess", "versionId": "V9_2"}, "chars": [],
+                "items": [{"itemId": "item_1", "name": "测试长剑"},
+                          {"itemId": "item_2", "name": "带说明的装备", "desc": "森空岛给的说明"}],
+                "strategies": [{"strategyId": "s1", "initiatorName": "可露希尔", "name": "测试分队"}],
+                "bonds": [{"bondId": "bond_x", "name": "迅捷"}],
+            })
+            calls = []
+            service._render = lambda kind, resource, *args, **kwargs: calls.append(kwargs) or b"png"
+            chat = store_mod.Chat(9, 1, 77)
+            text, image = await service._command(chat, "装备", ["测试长剑"])
+            assert "装备的效果说明要用的游戏数据正在后台下载" in text and image and calls[-1]["effects"] == []
+            await service.gamedata._task
+            text, _ = await service._command(chat, "装备", ["测试长剑"])
+            assert text == "" and calls[-1]["effects"] == [("普通", ["攻击力+10%"]), ("精锐", ["攻击力+20%，卖掉时获得若干资金"])]
+            await service._command(chat, "分队", ["测试分队"])
+            assert calls[-1]["effects"] == [("", ["被动效果：初始资金+3"])]
+            await service._command(chat, "盟约", ["迅捷"])
+            assert calls[-1]["effects"][0][1][1] == "在场3名【迅捷】干员：生命提升"
+            await service._command(chat, "装备", ["带说明的装备"])
+            assert calls[-1]["effects"] is None, "森空岛给了说明就不用游戏数据"
+            await service.stop()
+    asyncio.run(run())
+
+
+def test_old_image_cache_and_old_season_deliveries_are_cleaned_daily():
+    assets = importlib.import_module(f"{PKG}.assets")
+
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            service, _ = make_service(store)
+            cache = store.path.parent / "assets"
+            cache.mkdir()
+            files = {name: cache / name for name in ("old", "used", "fresh", "tmpabc")}
+            for path in files.values():
+                path.write_bytes(b"x" * 100)
+            ancient = time.time() - 40 * 86400
+            for name in ("old", "used"):
+                os.utime(files[name], (ancient, ancient))
+            os.utime(files["tmpabc"], (time.time() - 2 * 86400,) * 2)
+            assets.touch(files["used"])
+            assert files["used"].stat().st_mtime > ancient + 86400, "出图用到时记一下"
+
+            store.save(binding("u", 1, season="act3autochess"))
+            store.archive("u", "act3autochess", [rec(1, NOW - 60)], NOW)
+            for season in ("act1autochess", "act3autochess", "act4autochess"):
+                store.record_delivery((9, "group:77", season, f"scene-{season}"), [], NOW)
+            service._resource_cache = (time.monotonic(), {"versionInfo": {"seasonId": "act4autochess"}})
+            assert await service.cleanup_once() == (2, 200, 1), "删掉很久没用的图、写一半的临时文件和旧赛季的播报记录"
+            assert {path.name for path in cache.iterdir()} == {"used", "fresh"}
+            assert not store.delivered((9, "group:77", "act1autochess", "scene-act1autochess"))
+            assert store.delivered((9, "group:77", "act3autochess", "scene-act3autochess")), "存档里还有的赛季留着"
+            assert store.delivered((9, "group:77", "act4autochess", "scene-act4autochess")), "当前赛季留着"
+            assert await service.cleanup_once() is None, "一天只清一次"
+            assert await service.cleanup_once(time.time() + 86400 + 5) == (0, 0, 0)
+            report = (await service._command(store_mod.Chat(9, 5, role="admin"), "诊断", []))[0]
+            assert "缓存清理：" in report and "0 条旧赛季播报记录" in report, report
+    asyncio.run(run())
+
+
+def test_season_resource_is_kept_on_disk_for_restarts_and_outages():
+    season_resource = {"versionInfo": {"seasonId": "act3autochess", "versionId": "V3_1"},
+                       "chars": [{"charId": "c1", "name": "测试近卫"}]}
+
+    class CountingClient(FakeClient):
+        def __init__(self, fail=False):
+            super().__init__()
+            self.resource_calls, self.fail = 0, fail
+
+        async def get_garrison_resource(self, cred, uid, season_id="", version_id=""):
+            self.resource_calls += 1
+            if self.fail:
+                raise skland.SklandAuthError("测试：凭证失效")
+            return {**season_resource}
+
+    def restart(fail=False):
+        service, _ = make_service(store)
+        service.client = CountingClient(fail)
+        return service
+
+    async def run():
+        with tmp:
+            store.save(binding("u", 1))
+            b = store.get(store_mod.Chat(9, 1))
+            first = restart()
+            await first._resource(b)
+            path = store.path.parent / "resource.json"
+            assert path.exists() and first.client.resource_calls == 1
+            saved = path.read_bytes()
+
+            second = restart()
+            assert (await second._resource(b))["chars"][0]["name"] == "测试近卫"
+            assert second.client.resource_calls == 0, "重启后磁盘上那份够新，不用再问森空岛"
+
+            old = time.time() - 3600
+            os.utime(path, (old, old))
+            third = restart(fail=True)
+            assert (await third._any_resource(store_mod.Chat(9, 1, 77)))["chars"][0]["name"] == "测试近卫"
+            assert third.client.resource_calls == 1, "旧了会去拉，拉不下来就用磁盘上的"
+            _, image = await third._command(store_mod.Chat(9, 1, 77), "百科", ["测试近卫"])
+            assert image, "凭证失效时百科照样能查"
+            report = (await third._command(store_mod.Chat(9, 5, role="admin"), "诊断", []))[0]
+            assert "用磁盘上存的 act3autochess" in report, report
+
+            os.utime(path, (old, old))
+            restart()._save_resource({**season_resource})
+            assert path.read_bytes() == saved and path.stat().st_mtime > old + 60, "内容没变只更新修改时间"
+
+            store.remove(store_mod.Chat(9, 1))
+            assert (await restart()._any_resource(store_mod.Chat(9, 2, 77)))["chars"], "没人绑定了也能用存下的资源"
+    tmp, store = make_store()
     asyncio.run(run())
 
 

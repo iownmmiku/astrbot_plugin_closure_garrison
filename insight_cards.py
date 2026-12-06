@@ -400,9 +400,11 @@ class GarrisonCards(WeishuCards):
             cy += len(lines) * 30
         return box_h
 
-    def render_wiki_card(self, entry: wiki.Entry, rows: list[dict] | None = None) -> bytes:
+    def render_wiki_card(
+        self, entry: wiki.Entry, rows: list[dict] | None = None, effects: list[tuple[str, list[str]]] | None = None
+    ) -> bytes:
         """rows：干员「合成等级」每一行（gamedata.rows 的结果，带游戏数据里的数值、天赋和卫戍效果）；
-        不给就只用森空岛的精英阶段和等级。"""
+        不给就只用森空岛的精英阶段和等级。effects：装备、盟约、分队从游戏数据补的效果（gamedata.effect_blocks）。"""
         width = 1200
         measure = self._measure()
         body_f = font(18)
@@ -413,9 +415,9 @@ class GarrisonCards(WeishuCards):
         own_bonds = wiki.char_bonds(self.resource, data) if entry.kind == "char" else []
         traits = (rows if rows is not None else gamedata.rows(data.get("traits"), None)) if entry.kind == "char" else []
         stat_labels = next(([label for label, _ in row["stats"]] for row in traits if row["stats"]), [])[:len(STAT_X)]
-        effects = self._wrap_blocks(
-            measure, [(row["label"], [(line, "body") for line in row["effect"]]) for row in traits if row["effect"]], width
-        )
+        effect_title = "卫戍效果" if entry.kind == "char" else "效果"
+        effect_rows = [(row["label"], row["effect"]) for row in traits if row["effect"]] if entry.kind == "char" else (effects or [])
+        effects = self._wrap_blocks(measure, [(label, [(line, "body") for line in lines]) for label, lines in effect_rows], width)
         with_talents = [row for row in traits if row["talents"]]
         if with_talents and all(row["talents"] == with_talents[0]["talents"] for row in with_talents):
             with_talents = [{"label": "", "talents": with_talents[0]["talents"]}]  # 各档天赋一样就只写一遍
@@ -438,7 +440,7 @@ class GarrisonCards(WeishuCards):
             height += 44 + max(1, self._chip_rows([b.get("name") or "" for b in own_bonds], width - 80)) * 48 + 24
         if members:
             height += 44 + ((len(members) + 5) // 6) * 150 + 24
-        if not (sections or traits or own_bonds or members):
+        if not (sections or traits or own_bonds or members or effects):
             height += 80 + 24
         height += 80
         img, draw = self._canvas(width, height)
@@ -490,7 +492,7 @@ class GarrisonCards(WeishuCards):
                 draw.text((70, y + 18 + j * 30), line, font=body_f, fill=TEXT)
             y += box_h + 24
         if effects:
-            self._section(draw, y, "卫戍效果")
+            self._section(draw, y, effect_title)
             y += 44
             y += self._draw_blocks(draw, y, width, effects) + 24
         if traits:
@@ -548,7 +550,7 @@ class GarrisonCards(WeishuCards):
                 level = wiki._number(char.get("shopLevel"))
                 draw.text((x0 + tile_w / 2, y0 + 120), f"{level} 阶" if level else "", font=font(13), fill=DIM, anchor="mm")
             y += ((len(members) + 5) // 6) * 150 + 24
-        if not (sections or traits or own_bonds or members):
+        if not (sections or traits or own_bonds or members or effects):
             self._empty(draw, y, width, "森空岛的资料里没有这一项的说明文字")
         uses_gamedata = effects or talents or stat_labels
         self._footer(draw, img, height - 62, "森空岛 · ArknightsGameData" if uses_gamedata else "森空岛 · 卫戍协议战绩接口")

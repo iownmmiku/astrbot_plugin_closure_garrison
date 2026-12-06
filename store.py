@@ -232,6 +232,17 @@ class WeishuStore:
                 )
         return len(old)
 
+    def prune_deliveries(self, current: str = "") -> int:
+        """删掉旧赛季的播报记录：存档（只留最近两个赛季）和绑定里都没有、也不是 current 的赛季。返回删掉的条数。"""
+        with self.connect() as conn:
+            cursor = conn.execute(
+                "DELETE FROM deliveries WHERE season != ? "
+                "AND season NOT IN (SELECT DISTINCT season FROM matches) "
+                "AND season NOT IN (SELECT DISTINCT season FROM bindings WHERE season IS NOT NULL)",
+                (current or "",),
+            )
+            return max(0, cursor.rowcount)
+
     def last_fetch(self, uid: str, season: str) -> int:
         with self.connect() as conn:
             row = conn.execute(
