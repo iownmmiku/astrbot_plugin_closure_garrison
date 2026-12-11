@@ -78,7 +78,7 @@ def _tool_chat(event: AstrMessageEvent) -> Chat:
     return Chat(bot_id, user_id)
 
 
-@register(PLUGIN_NAME, "iownmmiku", "可露希尔的卫戍终端", "0.1.7")
+@register(PLUGIN_NAME, "iownmmiku", "可露希尔的卫戍终端", "0.1.8")
 class WeishuPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)

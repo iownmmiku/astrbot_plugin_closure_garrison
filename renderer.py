@@ -8,6 +8,7 @@
 素材由 service 渲染前用 assets.prefetch 并发下好，这里优先读缓存；缺图时才逐张下载兜底。
 """
 import json
+import sys
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -57,7 +58,6 @@ FALLBACK_FONTS = (
     ("/usr/share/fonts/wqy-microhei/wqy-microhei.ttc", "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc"),
     ("/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/PingFang.ttc"),
 )
-_FONT_META: dict[int, tuple[int, bool]] = {}
 
 
 @lru_cache(maxsize=1)
@@ -68,14 +68,23 @@ def supported_chars() -> frozenset[str]:
         return frozenset()  # 没有清单就当完整字体用，不做回退
 
 
+def _font_source():
+    """Windows 上按路径加载时，FreeType 在字体对象活着期间一直映射着这个文件，AstrBot 更新插件、
+    手动覆盖插件文件夹时就换不掉它（有的盘上连删都删不掉），所以先读进内存再交给 Pillow。
+    别的系统照旧按路径加载：映射的文件能删能换，也不用每个字号各占一份内存。"""
+    if sys.platform == "win32":
+        return BytesIO(FONT_PATH.read_bytes())
+    return str(FONT_PATH)
+
+
 @lru_cache(maxsize=64)
 def font(size, bold=False):
     try:
-        face = ImageFont.truetype(str(FONT_PATH), size)
+        face = ImageFont.truetype(_font_source(), size)
     except OSError as exc:
         raise OSError("无法加载卫戍中文字体，请检查安装包中的 fonts/NotoSansSC.ttf") from exc
     face.set_variation_by_axes([700 if bold else 400])
-    _FONT_META[id(face)] = (size, bold)
+    face.weishu_size = (size, bold)  # 缺字时按它挑同字号的系统字体
     return face
 
 
@@ -90,10 +99,16 @@ def fallback_font(size, bold=False):
     return None
 
 
+def release_fonts() -> None:
+    """插件停止时丢掉缓存的字体，别让旧插件的字体对象一直留在 AstrBot 进程里。"""
+    font.cache_clear()
+    fallback_font.cache_clear()
+
+
 def pick_font(face, text):
     """text 里有子集没有的字时，换成同字号的系统字体；找不到系统字体就照旧（会显示方框）。"""
     chars = supported_chars()
-    meta = _FONT_META.get(id(face))
+    meta = getattr(face, "weishu_size", None)
     if not chars or meta is None or not text or set(str(text)) <= chars:
         return face
     return fallback_font(*meta) or face

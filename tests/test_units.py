@@ -318,6 +318,36 @@ def test_subset_font_and_fallback():
         assert not missing, (path.name, missing)
 
 
+def test_plugin_font_file_is_not_held_while_cards_render():
+    """Windows 上按路径加载字体时 FreeType 一直映射着文件，AstrBot 更新插件或手动覆盖插件文件夹时换不掉它。"""
+    import shutil
+
+    from PIL import Image
+
+    original = renderer.FONT_PATH
+    with tempfile.TemporaryDirectory() as tmp:  # 纯英文路径：Pillow 只对带中文的路径自己先读进内存
+        copy = Path(tmp) / "fonts" / "NotoSansSC.ttf"
+        copy.parent.mkdir()
+        shutil.copy(original, copy)
+        renderer.font.cache_clear()
+        renderer.FONT_PATH = copy
+        try:
+            face = renderer.font(23, True)
+            renderer.Draw(Image.new("RGB", (240, 60))).text((0, 0), "卫戍协议 䶮", font=face)
+            fallback = renderer.fallback_font(23, True)
+            if fallback is not None:
+                assert renderer.pick_font(face, "博士䶮") is fallback, "缺字照样换系统字体"
+            shutil.copy(original, copy)  # 插件更新时覆盖旧文件
+            os.replace(copy, copy.with_suffix(".old"))
+            assert renderer.font(23, True) is face, "已经加载的字体照常用"
+            renderer.release_fonts()
+            assert renderer.font.cache_info().currsize == 0 and renderer.fallback_font.cache_info().currsize == 0, \
+                "插件停止时丢掉缓存的字体"
+        finally:
+            renderer.FONT_PATH = original
+            renderer.font.cache_clear()
+
+
 def test_cards_render_with_rare_name_empty_squad_and_help():
     import httpx
 

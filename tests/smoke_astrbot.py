@@ -410,7 +410,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     try:
         metadata = PluginManager._load_plugin_metadata(str(ROOT))
         assert metadata and metadata.name == NAME == main_mod.PLUGIN_NAME
-        assert metadata.author == "iownmmiku" and metadata.version == "0.1.7"
+        assert metadata.author == "iownmmiku" and metadata.version == "0.1.8"
         assert metadata.display_name == "可露希尔的卫戍终端"
         checks.append("真实 PluginManager 读取 metadata.yaml：名称、作者、版本、显示名")
 
@@ -772,7 +772,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         assert pngs(sent[0][1])
         _, sent = await run("/卫戍 诊断", sender=ADMIN, group=False)
         report = texts(sent[0][1])
-        assert report.startswith("可露希尔的卫戍终端 0.1.7 · 诊断") and "绑定 2 人" in report, report
+        assert report.startswith("可露希尔的卫戍终端 0.1.8 · 诊断") and "绑定 2 人" in report, report
         assert "森空岛连通：正常" in report and "鲍勃#2002（QQ 20002）" in report and "出错：森空岛凭证已失效" in report, report
         assert "cred-" not in report, "诊断里不能出现凭证"
         assert "Boss 名表：" in report or "boss_names.json 没收录的 Boss：" in report, report
@@ -784,7 +784,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         checks.append("插件管理员私聊 /卫戍 诊断：数量、缓存、连通性、每个账号最近的错误（凭证失效）、Boss 名表，不含凭证")
 
         _, sent = await run("/卫戍 诊断", sender=OWNER, group=False)
-        assert texts(sent[0][1]).startswith("可露希尔的卫戍终端 0.1.7 · 诊断"), texts(sent[0][1])
+        assert texts(sent[0][1]).startswith("可露希尔的卫戍终端 0.1.8 · 诊断"), texts(sent[0][1])
         _, sent = await run("/卫戍 诊断", sender=TEMP, group=False)
         assert texts(sent[0][1]) == "仅限授权管理员在私聊中使用。"
         checks.append("AstrBot 管理员不用填 admin_ids 也能私聊 /卫戍 诊断；普通人不行")
@@ -833,7 +833,9 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     finally:
         await plugin.terminate()
         assert plugin.service.poller is None
-    checks.append("terminate 取消后台轮询并关闭客户端")
+        renderer_mod = importlib.import_module(f"{NAME}.renderer")
+        assert renderer_mod.font.cache_info().currsize == 0, "停止后不再留着字体对象"
+    checks.append("terminate 取消后台轮询、关闭客户端、丢掉缓存的字体")
 
     print("\n".join(f"✓ {line}" for line in checks))
     print(f"图片已存到 {out}")

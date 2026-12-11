@@ -23,7 +23,7 @@ from .analysis import GAME_TIMEZONE
 from .bonds import core_bonds
 from .gamedata import GameData
 from .insight_cards import GarrisonCards
-from .renderer import _boss_names
+from .renderer import _boss_names, release_fonts
 from .settings import AppSettings
 from .skland import SklandAuthError, SklandClient, SklandError, qr_finish, qr_poll, qr_start
 from .store import Binding, Chat, WeishuStore, end_time, record_key
@@ -271,6 +271,7 @@ class WeishuService:
         self.poller = None
         await self.gamedata.close()
         await self.client.close()
+        release_fonts()
 
     async def handle(self, chat: Chat, text: str, mentions: tuple[int, ...] = ()):
         if not self.allowed(chat):

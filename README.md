@@ -2,13 +2,13 @@
 
 AstrBot 插件：在 QQ 里扫码绑定森空岛，出图查看明日方舟「卫戍协议」的战绩。除了个人的赛季统计、战绩列表和单局详情，还有战绩分析、拿手阵容、博士名片、干员图鉴和卫戍百科；群里有排行榜、两人对比、周报和日报。新对局播报会说出这局的高光和排名变化，卡片页眉的可露希尔会配上卫戍专用表情点评一句，机器人在平常聊天里也能回答「我最近卫戍打得怎么样」。
 
-- 版本 0.1.7
+- 版本 0.1.8
 - 需要 AstrBot 4.10.0 或以上，只支持 OneBot v11（aiocqhttp）适配器
 - 依赖：httpx、Pillow、qrcode（见 `requirements.txt`）
 
 ## 安装
 
-AstrBot 面板 →「插件」→「从文件安装」，上传 `astrbot_plugin_closure_garrison-0.1.7.zip`，然后启用「可露希尔的卫戍终端」。
+AstrBot 面板 →「插件」→「从文件安装」，上传 `astrbot_plugin_closure_garrison-0.1.8.zip`，然后启用「可露希尔的卫戍终端」。
 
 如果装了别的同样响应 `/卫戍` 的插件，**不要同时启用**，否则一条指令会被处理两次。
 
@@ -165,7 +165,7 @@ AstrBot 面板 →「插件」→「从文件安装」，上传 `astrbot_plugin_
 & 'D:\AstrBot\backend\python\python.exe' -B -X utf8 tests/smoke_astrbot.py --astrbot-path 'D:\AstrBot\backend\app'
 ```
 
-边界情况的单元测试（时间戳格式、空数据、赛季切换与清理、周边界、高光门槛、轮询分档、点评开销、报错分类、缺字回退、筛选和表现统计、阵容归类、免打扰与日报的时间窗、排名变化、老数据库升级、隐身、群管理权限、百科搜索、免打扰汇总、游戏数据的数值 / 天赋 / 卫戍效果和后台下载、装备 / 分队 / 盟约效果的补充、缓存清理、赛季资源存盘）不依赖 AstrBot。游戏数据表用 `tests/fake_gamedata.py` 里编的假表，不连 GitHub：
+边界情况的单元测试（时间戳格式、空数据、赛季切换与清理、周边界、高光门槛、轮询分档、点评开销、报错分类、缺字回退、筛选和表现统计、阵容归类、免打扰与日报的时间窗、排名变化、老数据库升级、隐身、群管理权限、百科搜索、免打扰汇总、游戏数据的数值 / 天赋 / 卫戍效果和后台下载、装备 / 分队 / 盟约效果的补充、缓存清理、赛季资源存盘、Windows 上不占着字体文件）不依赖 AstrBot。游戏数据表用 `tests/fake_gamedata.py` 里编的假表，不连 GitHub：
 
 ```powershell
 & 'D:\AstrBot\backend\python\python.exe' -B -X utf8 tests/test_units.py
