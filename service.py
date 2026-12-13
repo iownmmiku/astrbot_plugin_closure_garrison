@@ -958,7 +958,8 @@ class WeishuService:
             umo = self.store.route(chat) if chat and chat.temporary_group is None else None
             chars, items = assets.squad_ids([record])
             urls = assets.card_urls(
-                resource, records=[record], char_ids=chars, item_ids=items, players=[player], bonds=True
+                resource, records=[record], char_ids=chars, item_ids=items, players=[player],
+                bonds=True, portraits=True,
             )
             comment, _ = await asyncio.gather(
                 self._comment(umo, binding.uid, record, resource, season, marks), self._prefetch(urls)
@@ -1559,7 +1560,7 @@ class WeishuService:
             chars, item_ids = assets.squad_ids(recs)
             urls = assets.card_urls(
                 resource, records=recs, char_ids=chars, item_ids=item_ids,
-                players=[pl for pl, _ in players], bonds=True,
+                players=[pl for pl, _ in players], bonds=True, portraits=len(players) == 1,
             )
             comment, _ = await asyncio.gather(
                 self._comment(umo, b.uid, record, resource, season, marks[0]), self._prefetch(urls)

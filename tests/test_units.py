@@ -425,6 +425,78 @@ def test_plugin_font_file_is_not_held_while_cards_render():
             renderer.font.cache_clear()
 
 
+def test_match_styles_choose_once_and_render_every_variant_offline():
+    from unittest.mock import patch
+
+    from PIL import Image
+
+    styles = importlib.import_module(f"{PKG}.match_styles")
+    assert len(styles.STYLES) == len(set(styles.STYLES)) == 4
+    squad = [{"charId": "char_618_acrbot", "mergeLevel": 1, "equips": ["a", "b"] * 3}]
+    bosses = [{"bossId": "boss_17", "isKilled": True}, {"bossId": "boss_9", "isKilled": False}]
+    record = rec(1, NOW, squad=squad, bosses=bosses, ms=True)
+    record["bondInfo"] = [{"bondId": "b", "activate": True, "layer": 202}]
+    resource = {
+        "chars": [{"charId": "char_618_acrbot", "name": "暴躁铁皮", "halfBodyUrl": "https://example.invalid/portrait"}],
+        "items": [{"itemId": "a", "name": "测试装备"}, {"itemId": "b", "name": "变形同构体"}],
+        "bonds": [{"bondId": "b", "name": "测试盟约"}],
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        # 不提供 HTTP 客户端，缓存中没有立绘时也不能在渲染阶段发请求。
+        card = cards.WeishuCards(Path(tmp), None, resource)
+        player = {"nickname": "博士䶮" * 12}
+        for cls in styles.STYLES:
+            model = cls(card, player, record)
+            assert len(model.members[0]["equips"]) == 6
+            assert model.pacts[0].layer == 202
+            assert dict(model.stats)["用时"] == "20:00"
+            with patch.object(styles, "choice", return_value=cls) as select:
+                png = card.render_match_card(player, record, ["三连胜", "奖杯新高 1001"], "测试点评")
+                select.assert_called_once_with(styles.STYLES)
+                with Image.open(BytesIO(png)) as image:
+                    assert image.format == "PNG" and image.width == 1200
+                    image.verify()
+            card.show_emote = False
+            empty = rec(2, NOW, ok=False, squad=[])
+            assert cls(card, player, empty, quip="隐藏点评").quip == ""
+            with patch.object(styles, "choice", return_value=cls):
+                with Image.open(BytesIO(card.render_match_card(player, empty, ["三连败"]))) as image:
+                    image.verify()
+            card.show_emote = True
+    renderer.release_fonts()
+
+
+def test_match_boss_portraits_follow_the_bundled_catalogue():
+    styles = importlib.import_module(f"{PKG}.match_styles")
+    with tempfile.TemporaryDirectory() as tmp:
+        card = cards.WeishuCards(Path(tmp), None, {})
+        report = styles.Terminal(card, {}, rec(1, NOW))
+        for key, info in card.boss_names.items():
+            name, hidden, icon, killed = report.boss({"bossId": key, "isKilled": True})
+            assert name == info["name"] and hidden == info["hidden"] and killed
+            assert icon.getbbox()
+        assert report.boss({"bossId": "boss_2", "isHidden": True})[1]
+        assert report.boss({"bossId": "unknown"}) == (analysis.UNKNOWN_BOSS, False, None, False)
+    renderer.release_fonts()
+
+
+def test_prefetch_uses_half_body_only_for_single_match():
+    assets = renderer.assets
+    resource = {
+        "chars": [{"charId": "c", "avatarUrl": "avatar", "halfBodyUrl": "portrait"}],
+        "items": [{"itemId": "a", "iconUrl": "item"}],
+        "bonds": [{"bondId": "b", "iconUrl": "bond"}],
+        "image": [{"backgroundPc": "bg", "logoPc": "logo"}],
+    }
+    record = {"chessSquad": [{"chessInfo": {"charId": "c"}, "equips": ["a"]}],
+              "bondInfo": [{"bondId": "b", "activate": True}]}
+    chars, items = assets.squad_ids([record])
+    args = dict(records=[record], char_ids=chars, item_ids=items, players=[{"avatar_url": "player"}], bonds=True)
+    shared = {"logo", "item", "bond", "player"}
+    assert assets.card_urls(resource, **args, portraits=True) == shared | {"portrait"}
+    assert assets.card_urls(resource, **args) == shared | {"avatar", "bg"}
+
+
 def test_cards_render_with_rare_name_empty_squad_and_help():
     import httpx
 

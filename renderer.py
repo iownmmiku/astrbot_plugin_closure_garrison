@@ -101,8 +101,12 @@ def fallback_font(size, bold=False):
 
 def release_fonts() -> None:
     """插件停止时丢掉缓存的字体，别让旧插件的字体对象一直留在 AstrBot 进程里。"""
+    from .match_card import artwork, display
+
     font.cache_clear()
     fallback_font.cache_clear()
+    display.cache_clear()
+    artwork.cache_clear()
 
 
 def pick_font(face, text):
@@ -863,214 +867,9 @@ class WeishuRenderer:
 
     # ---------- 单局详情卡 ----------
     def render_match_card(self, player, record, highlights=(), quip="", losing_streak=0) -> bytes:
-        members = self.squad_members(record)
-        bosses = record.get("acBossInfo") or []
-        events = record.get("events") or []
-        ok = self.is_success(record)
-        delta = self.trophy_delta(record)
-        equipment_font = font(14)
-        equipment_line_height = 18
-        equipment_width = 86
-        icon_size = 58
-        equipment_label_top = icon_size + 3
-        measure = Draw(Image.new("RGB", (1, 1)))
-        equipment_layouts = []
-        for member in members:
-            tiles = []
-            layout_height = 0
-            slot_count = 2
-            if member["char_id"] == "char_618_acrbot":  # “暴躁铁皮”
-                is_elite = member["merge_level"] > 0 or member["level"] == 60
-                slot_count = 6 if is_elite or len(member["equips"]) > 4 else 4
-            items = member["equips"][:slot_count]
-            items += [("", None)] * (slot_count - len(items))
-            for start in range(0, len(items), 2):
-                row = items[start : start + 2]
-                labels = [
-                    wrap_text(measure, name, equipment_font, equipment_width - 2) if name else ()
-                    for name, _ in row
-                ]
-                for column, ((_, url), lines) in enumerate(zip(row, labels, strict=True)):
-                    tiles.append((column * equipment_width, layout_height, url, lines))
-                layout_height += equipment_label_top + max(map(len, labels)) * equipment_line_height + 5
-            equipment_layouts.append((tiles, layout_height))
-        row_offsets = []
-        squad_height = 0
-        for i in range(0, len(members), 5):
-            row_offsets.append(squad_height)
-            row_height = max(height for _, height in equipment_layouts[i : i + 5])
-            squad_height += max(150, 104 + row_height)
-        if not members:
-            squad_height = 64
-        width = 1200
-        bond_chips, bond_height, bond_summary = self._bond_layout(measure, record, width - 80)
-        bond_height = max(bond_height, 42)
-        height = 172 + 100 + 22 + 2 * 104 + 22
-        if highlights:
-            height += 44 + 40 + 22
-        height += 44 + squad_height + 10
-        height += 44 + bond_height + 20
-        if bosses:
-            height += 44 + 20 + 40 * min(len(bosses), 10)
-        if events:
-            height += 44 + 28 * min(len(events), 8)
-        height += 80
-        img = Image.new("RGB", (width, height), BG)
-        draw = Draw(img)
-        record_broken = any(("新" in h or "首" in h or "突破" in h) for h in highlights)
-        mood = emote.for_match(ok, losing_streak, delta, record_broken)
-        self._header(
-            img,
-            draw,
-            f"{fmt_date(record.get('gameEndTs'), '%Y-%m-%d %H:%M')} · {self.season_label()}",
-            "模拟成功" if ok else "模拟中断",
-            GREEN if ok else RED,
-            mood=mood,
-            quip=quip or emote.line(mood, f"{player.get('uid')}:{record.get('id') or record.get('gameEndTs')}"),
-        )
-        y = 172 + 14
-        self._player_line(img, draw, y, player)
-        y += 100
+        from .match_styles import render_random
 
-        info = [
-            ("难度", self.diff_label(record), GOLD_HI),
-            ("模式", self.mode_label(record), TEXT),
-            ("分队", self.band_label(record.get("bandId")), TEXT),
-            ("奖杯变化", f"{record.get('trophyBefore')} → {record.get('trophyAfter')}（{'+' if delta >= 0 else ''}{delta}）", GOLD if delta >= 0 else RED),
-            ("击杀", str(record.get("killCnt") or 0), TEXT),
-            ("同步次数", str(record.get("syncCnt") or 0), TEXT),
-            ("金币消耗", str(record.get("coinCost") or 0), TEXT),
-            ("回合", str(record.get("passRound") or 0), TEXT),
-            ("时长", fmt_dur(duration_sec(record)), TEXT),
-            ("Boss 击杀", f"{sum(1 for b in bosses if b.get('isKilled'))} / {len(bosses)}", TEXT),
-        ]
-        cell_w = (width - 80 - 4 * 14) / 5
-        for i, (k, v, color) in enumerate(info):
-            col = i % 5
-            row = i // 5
-            x0 = int(40 + col * (cell_w + 14))
-            y0 = int(y + row * 104)
-            draw.rounded_rectangle((x0, y0, x0 + cell_w, y0 + 92), 12, fill=PANEL, outline=BORDER, width=1)
-            draw.rectangle((x0, y0, x0 + 3, y0 + 92), fill=GOLD if row == 0 else BORDER_HI)
-            draw.text((x0 + 16, y0 + 12), k, font=font(14), fill=DIM)
-            if k == "分队":
-                band_icon = self._band_icon(record.get("bandId"), 26)
-                vx = x0 + 16
-                if band_icon is not None:
-                    img.paste(band_icon, (x0 + 14, y0 + 36), band_icon)
-                    vx = x0 + 48
-                s = self.strategies.get(record.get("bandId")) or {}
-                init = s.get("initiatorName") or v
-                name = s.get("name") or ""
-                draw.text((vx, y0 + 32), cut(draw, init, font(15, True), cell_w - (vx - x0) - 16), font=font(15, True), fill=color)
-                if name:
-                    draw.text((vx, y0 + 58), cut(draw, name, font(13), cell_w - (vx - x0) - 16), font=font(13), fill=DIM)
-            else:
-                draw.text((x0 + 16, y0 + 40), cut(draw, v, font(18, True), cell_w - 28), font=font(18, True), fill=color)
-        y += 2 * 104 + 22
-
-        if highlights:
-            self._section(draw, y, "本局高光")
-            self._chips(img, draw, 40, y + 44, list(highlights)[:3], width - 40)
-            y += 44 + 40 + 22
-
-        self._section(draw, y, "本局阵容", f"{len(members)} 名干员")
-        y += 44
-        draw.rounded_rectangle((40, y, width - 40, y + squad_height + 6), 12, fill=PANEL, outline=BORDER, width=1)
-        if not members:
-            draw.text((64, y + 24), "这局没有记录到阵容数据", font=font(17), fill=DIM)
-        for i, m in enumerate(members):
-            col = i % 5
-            row = i // 5
-            cx = 62 + col * 224
-            cy = y + 16 + row_offsets[row]
-            av = self._avatar(m["char_id"], 70)
-            if av is not None:
-                img.paste(av, (cx, cy), av)
-                draw.ellipse((cx, cy, cx + 70, cy + 70), outline=GOLD, width=2)
-            else:
-                draw.ellipse((cx, cy, cx + 70, cy + 70), fill=PANEL2, outline=GOLD, width=2)
-                draw.text((cx + 22, cy + 18), m["name"][:1], font=font(26, True), fill=GOLD_HI)
-            ev = m.get("evolve")
-            ev_txt = ""
-            if ev is not None:
-                try:
-                    ev_txt = ["精0", "精1", "精2"][min(2, max(0, int(ev)))]
-                except (TypeError, ValueError):
-                    ev_txt = ""
-            draw.text((cx + 84, cy + 2), cut(draw, m["name"], font(18, True), 124), font=font(18, True), fill=TEXT)
-            lv = f"Lv{m['level']}" if m.get("level") is not None else ""
-            extra = ""
-            if int(m.get("merge_level") or 0) >= 1:
-                extra = " · 合体"
-            elif ev_txt:
-                extra = f" · {ev_txt}"
-            draw.text((cx + 84, cy + 28), cut(draw, lv + extra, font(13), 138), font=font(13), fill=GOLD_HI)
-            tier = int(m.get("tier") or 0)
-            if tier > 0:
-                stars = "★" * min(6, tier)
-                draw.text((cx + 84, cy + 46), stars, font=font(12), fill=GOLD)
-            for left, top, url, lines in equipment_layouts[i][0]:
-                center_x = cx + left + equipment_width // 2
-                tile_y = cy + 78 + top
-                icon_x = center_x - icon_size // 2
-                draw.rounded_rectangle(
-                    (icon_x, tile_y, icon_x + icon_size, tile_y + icon_size),
-                    radius=6,
-                    fill=PANEL2,
-                    outline=BORDER,
-                )
-                icon = self._asset(url)
-                if icon is not None:
-                    icon = ImageOps.contain(icon, (icon_size - 6, icon_size - 6), Image.Resampling.LANCZOS)
-                    icon_pos = (center_x - icon.width // 2, tile_y + (icon_size - icon.height) // 2)
-                    img.paste(icon, icon_pos, icon)
-                elif not lines:
-                    middle_y = tile_y + icon_size // 2
-                    draw.line((center_x - 5, middle_y, center_x + 5, middle_y), fill=BORDER)
-                label_y = tile_y + equipment_label_top
-                for line_index, line in enumerate(lines):
-                    draw.text(
-                        (center_x, label_y + line_index * equipment_line_height),
-                        line,
-                        anchor="mt",
-                        font=equipment_font,
-                        fill=TEAL,
-                    )
-        y += squad_height + 10
-
-        self._section(draw, y, "本局盟约", bond_summary)
-        y += 44
-        if bond_chips:
-            self._draw_bond_chips(img, draw, (40, y), bond_chips)
-        else:
-            draw.text((64, y), "本局没有激活的盟约（对局中断或盟约未成形时常见）", font=font(17), fill=DIM)
-        y += bond_height + 20
-
-        if bosses:
-            self._section(draw, y, "Boss 击杀明细", f"{sum(1 for b in bosses if b.get('isKilled'))} / {len(bosses)}")
-            y += 44
-            draw.rounded_rectangle((40, y, width - 40, y + 20 + 40 * min(len(bosses), 10)), 12, fill=PANEL, outline=BORDER, width=1)
-            for i, b in enumerate(bosses[:10]):
-                ry = y + 14 + i * 40
-                bname, hidden = analysis.boss_name(self.boss_names, b)
-                draw.text((64, ry), cut(draw, bname, font(17, True), 300), font=font(17, True), fill=TEXT)
-                color = GREEN if b.get("isKilled") else RED
-                draw.text((400, ry), "已击杀" if b.get("isKilled") else "未击杀", font=font(17, True), fill=color)
-                if hidden:
-                    draw.text((520, ry), "隐藏 Boss", font=font(15), fill=DIM)
-            y += 20 + 40 * min(len(bosses), 10) + 16
-
-        if events:
-            self._section(draw, y, "对局事件")
-            y += 44
-            for ev in events[:8]:
-                draw.text((64, y), cut(draw, str(ev), font(15), width - 120), font=font(15), fill=DIM)
-                y += 28
-            y += 8
-
-        self._footer(draw, img, height - 62)
-        return _png(img)
+        return render_random(self, player, record, highlights, quip, losing_streak)
 
     # ---------- 同局多人组队战报 ----------
     def render_multi_match_card(self, players_records, highlights=None, quip="") -> bytes:
