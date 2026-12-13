@@ -282,6 +282,83 @@ def test_comment_scope_and_daily_limit():
     asyncio.run(run())
 
 
+def test_comment_pauses_when_the_model_keeps_failing():
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            calls, mode = [], {"fail": None}
+            not_found = type("NotFoundError", (Exception,), {"status_code": 404})
+
+            async def commenter(umo, system, prompt):
+                calls.append(umo)
+                if mode["fail"] == "lasting":
+                    raise service_mod.CommentError("坏模型", not_found("model not found"))
+                if mode["fail"] == "flaky":
+                    raise service_mod.CommentError("抽风模型", RuntimeError("502"))
+                if mode["fail"] == "slow":
+                    await asyncio.sleep(1)
+                return "好"
+
+            service, _ = make_service(store, ai_comment_daily_limit=5)
+            service.commenter = commenter
+            res = {"chars": [], "strategies": []}
+            today = datetime.now(TZ).strftime("%Y-%m-%d")
+            before = len(STUB_LOGGER.records)
+
+            # 模型不存在 / 没权限：30 分钟内不再调用，也不占当天条数
+            mode["fail"] = "lasting"
+            assert await service._comment("g1", "u", rec(1, NOW), res, "s", []) == ""
+            assert await service._comment("g1", "u", rec(2, NOW), res, "s", []) == ""
+            assert calls == ["g1"], calls
+            warning = [m for level, m, _ in STUB_LOGGER.records[before:] if level == "warning"][-1]
+            assert "NotFoundError" in warning and "坏模型" in warning and "30 分钟" in warning, warning
+            assert service._comment_budget.get(("g1", today), 0) == 0
+            assert service._comment_pause["g1"][0] - time.time() > 29 * 60
+            mode["fail"] = None
+            assert await service._comment("g2", "u", rec(3, NOW), res, "s", []) == "好", "别的会话照常"
+            service._comment_pause["g1"] = (time.time() - 1, "NotFoundError", "坏模型")  # 暂停期过了
+            assert await service._comment("g1", "u", rec(4, NOW), res, "s", []) == "好"
+            assert "g1" not in service._comment_pause and service._comment_budget[("g1", today)] == 1
+
+            # 别的错误：连续 3 次才歇 10 分钟，失败的这几次照样占条数
+            mode["fail"], calls[:] = "flaky", []
+            for i in range(5, 9):
+                assert await service._comment("g3", "u", rec(i, NOW), res, "s", []) == ""
+            assert calls == ["g3"] * 3, calls
+            assert 9 * 60 < service._comment_pause["g3"][0] - time.time() <= 10 * 60
+            assert service._comment_budget[("g3", today)] == 3
+
+            # 等不到就不等了
+            mode["fail"] = "slow"
+            original = service_mod.COMMENT_WAIT
+            service_mod.COMMENT_WAIT = 0.05
+            try:
+                started = time.perf_counter()
+                assert await service._comment("g4", "u", rec(10, NOW), res, "s", []) == ""
+                assert time.perf_counter() - started < 0.5
+            finally:
+                service_mod.COMMENT_WAIT = original
+            info = [m for level, m, _ in STUB_LOGGER.records[before:] if level == "info" and "点评" in m]
+            assert any("TimeoutError" in m and "等了" in m for m in info), info
+            assert "g4" not in service._comment_pause, "一次超时不暂停"
+
+            status = service._comment_status()
+            assert "跟随各会话当前的聊天模型" in status and "暂停中 1 处" in status, status
+            assert "最近一次失败" in status and "TimeoutError" in status, status
+    asyncio.run(run())
+
+
+def test_lasting_failures_are_told_apart():
+    lasting = service_mod.lasting_failure
+    assert lasting(type("PermissionDeniedError", (Exception,), {})())
+    assert lasting(type("ProviderNotFoundError", (Exception,), {})())
+    assert lasting(type("APIStatusError", (Exception,), {"status_code": 401})())
+    assert lasting(type("ClientError", (Exception,), {"code": 403})())
+    assert not lasting(TimeoutError())
+    assert not lasting(type("APIStatusError", (Exception,), {"status_code": 503})())
+    assert not lasting(type("APIError", (Exception,), {"code": "model_overloaded"})())
+
+
 # ---------- 报错分类 ----------
 def test_error_messages_are_specific():
     import httpx
@@ -794,6 +871,114 @@ def test_each_command_logs_one_line_without_ids_or_arguments():
             assert lines[1].startswith("卫戍指令 查询 · 私聊 · 文字 · "), lines[1]
             assert lines[2].startswith("卫戍指令 其他 · 群聊 · "), lines[2]
             assert not any("12345" in line or "77" in line.split(" · ")[1] or "秘密" in line for line in lines)
+    asyncio.run(run())
+
+
+timing = importlib.import_module(f"{PKG}.timing")
+
+
+def test_phase_timings_merge_overlaps_and_follow_threads():
+    async def run():
+        with timing.phase("森空岛"):  # 不在指令里：什么也不记、也不报错
+            pass
+        with timing.measure() as phases:
+            async def fetch():
+                with timing.phase("森空岛"):
+                    await asyncio.sleep(0.05)
+
+            def render():
+                with timing.phase("出图"):
+                    time.sleep(0.02)
+
+            await asyncio.gather(fetch(), fetch(), fetch())
+            await asyncio.to_thread(render)
+        assert 0.04 <= phases.totals["森空岛"] < 0.12, "同时拉三个人按重叠后的时长算，不是三倍"
+        assert phases.totals["出图"] >= 0.015, "线程里的出图也记到这条指令上"
+        summary = phases.summary()
+        assert summary.startswith("森空岛 ") and " · 出图 " in summary and summary.endswith(" ms"), summary
+        assert timing._current.get() is None
+    asyncio.run(run())
+
+
+def test_skland_requests_are_timed_as_one_phase():
+    import httpx
+
+    def handler(request):
+        if request.url.path == "/api/v1/auth/refresh":
+            return httpx.Response(200, json={"code": 0, "data": {"token": "t"}})
+        return httpx.Response(200, json={"code": 0, "data": {"records": [{"id": 1}]}})
+
+    async def run():
+        client = skland.SklandClient()
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            with timing.measure() as phases:
+                assert await client.get_garrison_history("cred", "uid", "s") == [{"id": 1}]
+            assert set(phases.totals) == {"森空岛"}, phases.totals
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_command_log_says_where_the_time_went_and_bind_results_get_their_own_line():
+    import httpx
+
+    class SlowClient(FakeClient):
+        async def get_garrison_history(self, cred, uid, season_id):
+            with timing.phase("森空岛"):
+                await asyncio.sleep(0.03)
+            return [rec(1, NOW - 600), rec(2, NOW - 4000, ok=False)]
+
+        async def get_arknights_binding(self, cred):
+            return {"uid": "200", "nickname": "新博士#1", "channel": "官服"}
+
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            service, sent = make_service(store)
+            service.client = SlowClient()
+            store.save(binding("100", 1))
+            before = len(STUB_LOGGER.records)
+            await service.handle(store_mod.Chat(9, 1, 77), "战绩")
+            line = [m for _, m, _ in STUB_LOGGER.records[before:] if m.startswith("卫戍指令 战绩")][-1]
+            head, _, detail = line.partition("（")
+            assert " · 群聊 · 出图 · " in head and head.endswith(" ms"), line
+            assert detail.startswith("森空岛 ") and "出图 " in detail and detail.endswith(" ms）"), line
+            skland_ms = int(detail.split(" ")[1])
+            assert 25 <= skland_ms < 1000, line
+
+            originals = service_mod.qr_start, service_mod.qr_poll, service_mod.qr_finish
+
+            async def down(proxy=""):
+                raise httpx.ConnectError("down")
+
+            async def start(proxy=""):
+                return {"url": "https://example.invalid/scan", "scan_id": "s"}
+
+            async def poll(scan_id, proxy=""):
+                return "code"
+
+            async def finish(code, proxy=""):
+                return {"cred": "cred-new"}
+
+            async def bind(user):
+                await service.handle(store_mod.Chat(9, user, 77), "绑定")
+                await asyncio.gather(*list(service.pending.values()))
+
+            try:
+                before = len(STUB_LOGGER.records)
+                service_mod.qr_start = down
+                await bind(24680)
+                service_mod.qr_start, service_mod.qr_poll, service_mod.qr_finish = start, poll, finish
+                await bind(13579)
+            finally:
+                service_mod.qr_start, service_mod.qr_poll, service_mod.qr_finish = originals
+            lines = [m for level, m, _ in STUB_LOGGER.records[before:] if level == "info"]
+            assert sum(m.startswith("卫戍指令 绑定 · 群聊 · 开始扫码 · ") for m in lines) == 2, lines
+            assert any(m.startswith("卫戍绑定 · 群聊 · 失败（ConnectError） · ") for m in lines), lines
+            assert any(m.startswith("卫戍绑定 · 群聊 · 绑定成功 · ") for m in lines), lines
+            assert not any("24680" in m or "13579" in m for m in lines if m.startswith("卫戍")), "日志不记 QQ 号"
+            assert store.get(store_mod.Chat(9, 13579, 77)).nickname == "新博士#1"
     asyncio.run(run())
 
 

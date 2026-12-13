@@ -10,7 +10,7 @@ from astrbot.api.message_components import At, Image
 from astrbot.api.star import Context, Star, StarTools, register
 
 from .astr_store import AstrStore, qq_id
-from .service import WeishuService
+from .service import CommentError, WeishuService
 from .settings import AppSettings
 from .store import Chat
 
@@ -78,7 +78,7 @@ def _tool_chat(event: AstrMessageEvent) -> Chat:
     return Chat(bot_id, user_id)
 
 
-@register(PLUGIN_NAME, "iownmmiku", "可露希尔的卫戍终端", "0.1.8")
+@register(PLUGIN_NAME, "iownmmiku", "可露希尔的卫戍终端", "0.1.9")
 class WeishuPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -101,13 +101,17 @@ class WeishuPlugin(Star):
     async def _comment(self, umo: str | None, system: str, prompt: str) -> str | None:
         """用 AstrBot 的聊天模型写一句可露希尔点评。"""
         provider_id = self.settings.ai_comment_provider
-        if not provider_id:
-            if not umo:
-                return None
-            provider_id = await self.context.get_current_chat_provider_id(umo)
-        response = await self.context.llm_generate(
-            chat_provider_id=provider_id, prompt=prompt, system_prompt=system
-        )
+        if not provider_id and not umo:
+            return None
+        try:
+            if not provider_id:
+                provider_id = await self.context.get_current_chat_provider_id(umo)
+            response = await self.context.llm_generate(
+                chat_provider_id=provider_id, prompt=prompt, system_prompt=system
+            )
+        except Exception as exc:
+            # 带上模型名，日志和 /卫戍 诊断 里才知道是哪个模型坏了
+            raise CommentError(provider_id or "会话当前模型", exc) from exc
         return getattr(response, "completion_text", None)
 
     @filter.llm_tool(name="weishu_record")

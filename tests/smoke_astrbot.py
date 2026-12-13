@@ -316,7 +316,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     async def llm_generate(*, chat_provider_id, prompt=None, system_prompt=None, **kwargs):
         llm.calls.append({"provider": chat_provider_id, "prompt": prompt, "system": system_prompt})
         if llm.fail:
-            raise RuntimeError("测试：模型失败")
+            raise llm.fail if isinstance(llm.fail, Exception) else RuntimeError("测试：模型失败")
         return SimpleNamespace(completion_text=llm.reply)
 
     fake_context.get_current_chat_provider_id = get_current_chat_provider_id
@@ -410,7 +410,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     try:
         metadata = PluginManager._load_plugin_metadata(str(ROOT))
         assert metadata and metadata.name == NAME == main_mod.PLUGIN_NAME
-        assert metadata.author == "iownmmiku" and metadata.version == "0.1.8"
+        assert metadata.author == "iownmmiku" and metadata.version == "0.1.9"
         assert metadata.display_name == "可露希尔的卫戍终端"
         checks.append("真实 PluginManager 读取 metadata.yaml：名称、作者、版本、显示名")
 
@@ -541,6 +541,18 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         assert pngs(sent[0][1]), "模型失败时也要出图"
         llm.fail = False
         checks.append("单局卡的可露希尔点评由 AstrBot 模型写（带阵容等数据）；模型失败时退回固定台词照样出图")
+
+        llm.fail = type("NotFoundError", (Exception,), {"status_code": 404})("测试：模型不存在")
+        calls_before = len(llm.calls)
+        _, sent = await run("/卫戍 对局 4")
+        assert pngs(sent[0][1]) and len(llm.calls) == calls_before + 1
+        _, sent = await run("/卫戍 对局 5")
+        assert pngs(sent[0][1]) and len(llm.calls) == calls_before + 1, "模型不存在之后应暂停调用"
+        paused = plugin.service._comment_pause
+        assert [(name, provider) for _, name, provider in paused.values()] == [("NotFoundError", "fake-provider")]
+        paused.clear()
+        llm.fail = False
+        checks.append("模型返回「不存在」后 30 分钟内不再调用，单局卡直接用固定台词；暂停记着是哪个模型、什么错")
 
         _, sent = await run("/卫戍 干员")
         save_png(pngs(sent[0][1])[0], "6-operators.png")
@@ -772,7 +784,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         assert pngs(sent[0][1])
         _, sent = await run("/卫戍 诊断", sender=ADMIN, group=False)
         report = texts(sent[0][1])
-        assert report.startswith("可露希尔的卫戍终端 0.1.8 · 诊断") and "绑定 2 人" in report, report
+        assert report.startswith("可露希尔的卫戍终端 0.1.9 · 诊断") and "绑定 2 人" in report, report
         assert "森空岛连通：正常" in report and "鲍勃#2002（QQ 20002）" in report and "出错：森空岛凭证已失效" in report, report
         assert "cred-" not in report, "诊断里不能出现凭证"
         assert "Boss 名表：" in report or "boss_names.json 没收录的 Boss：" in report, report
@@ -784,7 +796,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         checks.append("插件管理员私聊 /卫戍 诊断：数量、缓存、连通性、每个账号最近的错误（凭证失效）、Boss 名表，不含凭证")
 
         _, sent = await run("/卫戍 诊断", sender=OWNER, group=False)
-        assert texts(sent[0][1]).startswith("可露希尔的卫戍终端 0.1.8 · 诊断"), texts(sent[0][1])
+        assert texts(sent[0][1]).startswith("可露希尔的卫戍终端 0.1.9 · 诊断"), texts(sent[0][1])
         _, sent = await run("/卫戍 诊断", sender=TEMP, group=False)
         assert texts(sent[0][1]) == "仅限授权管理员在私聊中使用。"
         checks.append("AstrBot 管理员不用填 admin_ids 也能私聊 /卫戍 诊断；普通人不行")

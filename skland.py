@@ -10,6 +10,8 @@ import time
 
 import httpx
 
+from .timing import phase
+
 APP_CODE = "4ca99fa6b56cc2ba"
 PASSPORT = "https://as.hypergryph.com"
 ZONAI = "https://zonai.skland.com"
@@ -123,6 +125,10 @@ class SklandClient:
         uid: str = "",
         retry: bool = True,
     ) -> dict:
+        with phase("森空岛"):  # 指令日志里的分段耗时，连同刷新 token 一起算
+            return await self._api_get(path, cred, params, uid, retry)
+
+    async def _api_get(self, path: str, cred: str, params: dict | None, uid: str, retry: bool) -> dict:
         client = await self._get_client()
         token = await self.refresh_token(cred)
         query = str(httpx.QueryParams(params or {}))
@@ -137,7 +143,7 @@ class SklandClient:
         if resp.status_code == 401 or code in AUTH_CODES:
             if retry:
                 self.drop_token(cred)
-                return await self.api_get(path, cred, params, uid, retry=False)
+                return await self._api_get(path, cred, params, uid, retry=False)
             raise SklandAuthError(f"森空岛拒绝了凭证: {payload.get('message')}")
         if not resp.is_success or code not in (0, None):
             raise SklandError(f"森空岛接口失败: {payload.get('message')} (code={code})")

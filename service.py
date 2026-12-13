@@ -18,7 +18,7 @@ import httpx
 import qrcode
 from astrbot.api import logger
 
-from . import analysis, assets, gamedata, wiki
+from . import analysis, assets, gamedata, timing, wiki
 from .analysis import GAME_TIMEZONE
 from .bonds import core_bonds
 from .gamedata import GameData
@@ -139,6 +139,12 @@ CLEANUP_SECONDS = 86400  # 图片缓存和旧播报记录每天清理一次（�
 RESOURCE_TTL = 600  # 赛季资源对所有人一样，这么久内不重复向森空岛要
 GIVE_UP_SECONDS = 2 * 3600  # 播报 / 免打扰汇总 / 群报告连续发不出去这么久就放弃这一条，不再每轮重新出图重试
 COMMENT_HIGHLIGHT_ONLY = "只点评有高光的对局"
+COMMENT_WAIT = 8  # 点评最多等几秒，等不到就用固定台词（同时在下载素材，一般不额外拖慢出图）
+COMMENT_PAUSE = 30 * 60  # 模型不存在、没权限、找不到这类自己好不了的错误：这么久内不再调用
+COMMENT_STRIKES = 3  # 连续这么多次超时或出错……
+COMMENT_STRIKE_PAUSE = 10 * 60  # ……就歇这么久
+_LASTING_STATUS = {401, 403, 404}
+_LASTING_ERRORS = {"NotFoundError", "PermissionDeniedError", "AuthenticationError", "ProviderNotFoundError"}
 GROUP_CONCURRENCY = 3  # 群指令同时拉几个人的战绩
 
 
@@ -175,6 +181,23 @@ def short_name(nickname: str) -> str:
     return nickname.split("#")[0] or nickname
 
 
+class CommentError(Exception):
+    """点评模型调用失败，带上是哪个模型，好在日志和诊断里认出来。"""
+
+    def __init__(self, provider: str, cause: BaseException):
+        super().__init__(f"{provider}: {type(cause).__name__}")
+        self.provider = provider
+        self.cause = cause
+
+
+def lasting_failure(exc: BaseException) -> bool:
+    """模型不存在、没权限、凭证不对、AstrBot 里找不到这个模型：等多久都好不了，重试只会拖慢出图。"""
+    status = getattr(exc, "status_code", None)
+    if not isinstance(status, int):
+        status = getattr(exc, "code", None)
+    return (isinstance(status, int) and status in _LASTING_STATUS) or type(exc).__name__ in _LASTING_ERRORS
+
+
 class WeishuService:
     def __init__(
         self,
@@ -205,6 +228,9 @@ class WeishuService:
         self._resource_lock = asyncio.Lock()
         self._locks: dict[str, asyncio.Lock] = {}
         self._comment_budget: dict[tuple[str, str], int] = {}
+        self._comment_pause: dict[str, tuple[float, str, str]] = {}  # 会话或模型 -> (暂停到, 错误类型, 模型)
+        self._comment_strikes: dict[str, int] = {}  # 会话或模型 -> 连续失败次数
+        self._comment_error: tuple[int, str, str] | None = None  # 最近一次失败：(时间, 错误类型, 模型)
         self._health: dict[str, tuple[int, str]] = {}  # uid -> (时间, 最近一次拉取出的错)，拉取成功就清掉
         self._notices: list[tuple[Binding, Chat]] = []  # 待发的凭证失效提醒（免打扰时段先攒着）
         self._failing: dict[tuple, float] = {}  # 发不出去的播报 / 报告 -> 第一次失败的时间
@@ -273,6 +299,10 @@ class WeishuService:
         await self.client.close()
         release_fonts()
 
+    @staticmethod
+    def _scene(chat: Chat) -> str:
+        return "群聊" if chat.group_id is not None else "临时会话" if chat.temporary_group else "私聊"
+
     async def handle(self, chat: Chat, text: str, mentions: tuple[int, ...] = ()):
         if not self.allowed(chat):
             return
@@ -281,28 +311,33 @@ class WeishuService:
         command = parts[0].lower() if parts else "帮助"
         command = ALIASES.get(command, command)
         outcome = "无回复"
-        try:
+        with timing.measure() as phases:
             try:
-                reply, image = await self._command(chat, command, parts[1:], mentions)
-            except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
-                reply, image = self._error_text(exc), None
-                outcome = f"出错（{type(exc).__name__}）"
-            if (reply or image) and self.allowed(chat):
-                await self.send(chat, reply, image)
-                if outcome == "无回复":
-                    outcome = "出图" if image else "文字"
-        except Exception as exc:
-            outcome = f"回复发送失败（{type(exc).__name__}）"
-            raise
-        finally:
-            # 每条指令一行：指令名、场景、结果、耗时。不记 QQ 号、参数和消息内容
-            logger.info(
-                "卫戍指令 %s · %s · %s · %.0f ms",
-                command if command in KNOWN_COMMANDS else "其他",
-                "群聊" if chat.group_id is not None else "临时会话" if chat.temporary_group else "私聊",
-                outcome,
-                (time.perf_counter() - started) * 1000,
-            )
+                try:
+                    reply, image = await self._command(chat, command, parts[1:], mentions)
+                except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
+                    reply, image = self._error_text(exc), None
+                    outcome = f"出错（{type(exc).__name__}）"
+                if (reply or image) and self.allowed(chat):
+                    await self.send(chat, reply, image)
+                    if outcome == "无回复":
+                        outcome = "出图" if image else "文字"
+                elif command == "绑定" and chat.owner in self.pending:
+                    outcome = "开始扫码"  # 二维码和绑定结果由后台发，结果另记一行「卫戍绑定」
+            except Exception as exc:
+                outcome = f"回复发送失败（{type(exc).__name__}）"
+                raise
+            finally:
+                # 每条指令一行：指令名、场景、结果、耗时（以及慢在哪一段）。不记 QQ 号、参数和消息内容
+                detail = phases.summary()
+                logger.info(
+                    "卫戍指令 %s · %s · %s · %.0f ms%s",
+                    command if command in KNOWN_COMMANDS else "其他",
+                    self._scene(chat),
+                    outcome,
+                    (time.perf_counter() - started) * 1000,
+                    f"（{detail}）" if detail else "",
+                )
 
     @staticmethod
     def _classify(exc: Exception) -> str | None:
@@ -454,12 +489,15 @@ class WeishuService:
         return f"已在本群{verb}：{'、'.join(in_order(names))}。现在关掉的：{'、'.join(in_order(updated)) or '无'}"
 
     async def _login(self, chat: Chat):
+        started = time.monotonic()
+        outcome = "已取消"  # 解绑取消了扫码、或者插件停了
         try:
             try:
                 scan = await qr_start(self.proxy)
                 qr = BytesIO()
                 qrcode.make(scan["url"]).save(qr, format="PNG")
                 if not self.allowed(chat):
+                    outcome = "会话不可用"
                     return
                 timeout = self.settings.weishu_qr_timeout
                 async with asyncio.timeout(timeout):
@@ -481,6 +519,7 @@ class WeishuService:
                 cred = auth["cred"]
                 role = await self.client.get_arknights_binding(cred)
                 if not self.allowed(chat):
+                    outcome = "会话不可用"
                     return
                 friend = chat.group_id is None and chat.temporary_group is None
                 push = friend and self.settings.weishu_push_default
@@ -504,11 +543,14 @@ class WeishuService:
                     f"绑定成功 · QQ {chat.user_id} → {role['nickname']}（{role['channel']}）\n"
                     f"新对局播报{'开启' if push else '关闭'}。发送 /卫戍 查询 查看赛季统计。"
                 )
+                outcome = "绑定成功"
             except TimeoutError:
                 result = "二维码已过期，请重新发送 /卫戍 绑定。"
+                outcome = "二维码过期"
             except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
                 logger.warning("卫戍扫码绑定失败 (%s)", type(exc).__name__)
                 result = "绑定失败，请确认森空岛账号已关联明日方舟角色，再发送 /卫戍 绑定。"
+                outcome = f"失败（{type(exc).__name__}）"
             if self.allowed(chat):
                 await self.send(chat, result, None)
         except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
@@ -516,6 +558,8 @@ class WeishuService:
         finally:
             if self.pending.get(chat.owner) is asyncio.current_task():
                 self.pending.pop(chat.owner, None)
+            # 指令那行只写「开始扫码」，扫码的结果记在这里。同样不记 QQ 号
+            logger.info("卫戍绑定 · %s · %s · %.0f 秒", self._scene(chat), outcome, time.monotonic() - started)
 
     def _toggle(self, chat: Chat, binding: Binding, arg: str) -> str:
         if arg in ON:
@@ -681,7 +725,8 @@ class WeishuService:
     async def _prefetch(self, urls) -> None:
         """渲染前并发下载缺的素材；失败只记日志，渲染时会逐张兜底或画占位。"""
         try:
-            await assets.prefetch(self.store.path.parent / "assets", urls, self.proxy)
+            with timing.phase("素材"):
+                await assets.prefetch(self.store.path.parent / "assets", urls, self.proxy)
         except Exception as exc:  # noqa: BLE001
             logger.info("卫戍素材预取失败 (%s)", type(exc).__name__)
 
@@ -699,7 +744,8 @@ class WeishuService:
         return player
 
     def _render(self, kind, resource, *args, prefix: str = "/", **kwargs):
-        with httpx.Client(proxy=self.proxy or None, trust_env=False, timeout=5) as client:
+        # 在 to_thread 里跑，分段计时照样记到发起它的指令上；渲染时兜底下载的缺图也算在这段里
+        with timing.phase("出图"), httpx.Client(proxy=self.proxy or None, trust_env=False, timeout=5) as client:
             cards = GarrisonCards(self.store.path.parent / "assets", client, resource, self.settings.show_emote)
             cards.prefix = prefix  # 卡片上写的指令前缀（帮助卡、排行卡）
             methods = {
@@ -763,6 +809,11 @@ class WeishuService:
             return cached
         if self.settings.ai_comment_scope == COMMENT_HIGHLIGHT_ONLY and not marks:
             return ""
+        # 设了点评模型就按模型暂停，没设就按会话（各会话用自己当前的聊天模型）
+        who = self.settings.ai_comment_provider or umo or ""
+        paused = self._comment_pause.get(who)
+        if paused and paused[0] > time.time():
+            return ""
         limit = self.settings.ai_comment_daily_limit
         budget_key = (umo or "", datetime.now(GAME_TIMEZONE).strftime("%Y-%m-%d"))
         if limit and self._comment_budget.get(budget_key, 0) >= limit:
@@ -771,14 +822,66 @@ class WeishuService:
         self._comment_budget[budget_key] = self._comment_budget.get(budget_key, 0) + 1
         prompt = "博士刚打完的这局卫戍协议：\n" + self._describe(record, resource, season, marks)
         try:
-            text = await asyncio.wait_for(self.commenter(umo, COMMENT_SYSTEM, prompt), 15)
+            with timing.phase("点评"):
+                text = await asyncio.wait_for(self.commenter(umo, COMMENT_SYSTEM, prompt), COMMENT_WAIT)
         except Exception as exc:  # noqa: BLE001 - 点评失败就用固定台词
-            logger.info("卫戍点评生成失败 (%s)", type(exc).__name__)
+            self._comment_failed(who, budget_key, exc)
             return ""
+        self._comment_strikes.pop(who, None)
+        self._comment_pause.pop(who, None)
         text = re.sub(r"\s+", "", str(text or "")).strip("“”\"'「」『』")[:40]
         if text:
             self.store.save_comment(uid, key, text)
         return text
+
+    def _comment_failed(self, who: str, budget_key: tuple[str, str], exc: BaseException) -> None:
+        """点评失败：自己好不了的错误暂停 COMMENT_PAUSE；连续 COMMENT_STRIKES 次别的错误暂停 COMMENT_STRIKE_PAUSE。
+        暂停期间直接用固定台词，不再等模型。"""
+        cause = exc.cause if isinstance(exc, CommentError) else exc
+        provider = exc.provider if isinstance(exc, CommentError) else (self.settings.ai_comment_provider or "会话当前模型")
+        name = type(cause).__name__
+        now = time.time()
+        self._comment_error = (int(now), name, provider)
+        if lasting_failure(cause):
+            # 这类请求没真正生成，不占当天的点评条数
+            self._comment_budget[budget_key] = max(0, self._comment_budget.get(budget_key, 1) - 1)
+            self._comment_strikes.pop(who, None)
+            self._comment_pause[who] = (now + COMMENT_PAUSE, name, provider)
+            logger.warning(
+                "卫戍点评生成失败 (%s · 模型 %s)：%d 分钟内不再调用，用固定台词。请检查插件设置 ai_comment_provider",
+                name, provider, COMMENT_PAUSE // 60,
+            )
+            return
+        strikes = self._comment_strikes.get(who, 0) + 1
+        if strikes < COMMENT_STRIKES:
+            self._comment_strikes[who] = strikes
+            waited = f"，等了 {COMMENT_WAIT} 秒" if isinstance(cause, TimeoutError) else ""
+            logger.info("卫戍点评生成失败 (%s · 模型 %s%s)", name, provider, waited)
+            return
+        self._comment_strikes.pop(who, None)
+        self._comment_pause[who] = (now + COMMENT_STRIKE_PAUSE, name, provider)
+        logger.warning(
+            "卫戍点评连续 %d 次失败 (%s · 模型 %s)：%d 分钟内不再调用，用固定台词",
+            strikes, name, provider, COMMENT_STRIKE_PAUSE // 60,
+        )
+
+    def _comment_status(self) -> str:
+        """给 /卫戍 诊断 看的一行。"""
+        if not self.settings.ai_comment:
+            return "可露希尔点评：关"
+        model = self.settings.ai_comment_provider or "跟随各会话当前的聊天模型"
+        today = datetime.now(GAME_TIMEZONE).strftime("%Y-%m-%d")
+        used = sum(n for (_, day), n in self._comment_budget.items() if day == today)
+        line = f"可露希尔点评：开 · 模型 {model} · 每次最多等 {COMMENT_WAIT} 秒 · 今天调用 {used} 次"
+        now = time.time()
+        paused = sorted((until, name, provider) for until, name, provider in self._comment_pause.values() if until > now)
+        if paused:
+            until, name, provider = paused[-1]
+            line += f"\n· 暂停中 {len(paused)} 处：{provider} 出 {name}，到 {fmt_time(int(until))} 前用固定台词"
+        if self._comment_error:
+            when, name, provider = self._comment_error
+            line += f"\n· 最近一次失败：{fmt_time(when)} · {name} · 模型 {provider}"
+        return line
 
     # ---------- 个人查询 ----------
     async def _wiki(self, chat: Chat, query: str, kind: str | None):
@@ -1129,6 +1232,7 @@ class WeishuService:
         else:
             lines.append("赛季资源：还没拉取过")
         lines.append(self.gamedata.status())
+        lines.append(self._comment_status())
         quiet = self.settings.quiet_hours
         running = self.poller is not None and not self.poller.done()
         lines.append(
