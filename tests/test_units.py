@@ -1310,6 +1310,71 @@ def test_season_resource_is_kept_on_disk_for_restarts_and_outages():
     asyncio.run(run())
 
 
+def test_terminal_pages_cover_every_route_and_keep_emote_switch():
+    from unittest.mock import patch
+
+    from PIL import Image
+
+    ui = importlib.import_module(f"{PKG}.terminal_ui")
+    insight = importlib.import_module(f"{PKG}.insight_cards")
+    wiki = importlib.import_module(f"{PKG}.wiki")
+    resource = {
+        "chars": [{"charId": "c", "name": "干员", "shopLevel": 4, "bonds": [{"bondId": "b"}]}],
+        "bonds": [{"bondId": "b", "name": "盟约", "chars": [{"charId": "c"}]}],
+        "strategies": [{"strategyId": "s", "name": "分队"}],
+        "items": [{"itemId": "i", "name": "装备"}],
+    }
+    player = {"uid": "0", "nickname": "测试博士䶮" * 8}
+    record = rec(8, NOW, squad=[{"charId": "c", "equips": ["i"]}] * 11,
+                 bosses=[{"bossId": "future", "isKilled": False}], ms=True)
+    record.update(bandId="s", bondInfo=[{"bondId": "b", "activate": True, "layer": 3}])
+    assert renderer.duration_sec(record) == 1200
+    records = [record, rec(7, NOW - 1300, ok=False)]
+    rows, awards = analysis.weekly([("甲", 1, records), ("乙", 2, [])], NOW - 9000, NOW + 60)
+    entries = [dict(player=player, summary=analysis.summary(records), week=2, value="50%")] * 5
+
+    def check(data):
+        with Image.open(BytesIO(data)) as image:
+            assert image.width == 1200 and image.height > 328 and image.format == "PNG"
+            image.verify()
+            return image.height
+
+    with tempfile.TemporaryDirectory() as tmp:
+        c = insight.GarrisonCards(Path(tmp), None, resource, show_emote=False)
+        with patch.object(ui.emote, "image", side_effect=AssertionError("关闭表情时不应读取表情")):
+            check(c.render_stats_card(player, records))
+            check(c.render_list_card(player, records))
+            check(c.render_operator_card(player, records))
+            check(c.render_help_card(service_mod.HELP_SECTIONS))
+            check(c.render_rank_card(entries, "胜率"))
+            check(c.render_compare_card(player, records, player, []))
+            check(c.render_analysis_card(player, records, "本赛季"))
+            check(c.render_lineup_card(player, analysis.lineups(records, c.core), "本赛季", 2))
+            check(c.render_profile_card(player, records))
+            for title in ("群日报", "群周报", "免打扰汇总"):
+                check(c.render_weekly_card(rows, awards, {1: player}, NOW - 9000, NOW + 60, "本期", title))
+            for entry in wiki.entries(resource):
+                check(c.render_wiki_card(entry, effects=[("普通", ["测试效果" * 50])]))
+            short = check(c.render_multi_match_card([(player, records[1])]))
+            assert check(c.render_multi_match_card([(player, record), (player, records[1])])) > short
+        c.show_emote = True
+        plain = check(c.render_multi_match_card([(player, record)], quip="测试"))
+        assert check(c.render_multi_match_card([(player, record)], quip="很长的点评" * 25)) > plain
+
+
+def test_terminal_wiki_keeps_percentage_sequences_together():
+    from PIL import Image
+
+    insight = importlib.import_module(f"{PKG}.insight_cards")
+    draw = renderer.Draw(Image.new("RGB", (1, 1)))
+    face = renderer.font(25)
+    values = "+20%/30%/40%"
+    text = "攻击力、生命上限分别" + values
+    lines = list(insight.GarrisonCards._paragraph(draw, text, face, 294))
+    assert "".join(lines) == text and values in lines[-1]
+    assert all(renderer.text_w(draw, line, face) <= 294 for line in lines)
+
+
 if __name__ == "__main__":
     tests = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_") and inspect.isfunction(fn)]
     failed = 0

@@ -1,12 +1,5 @@
-"""卫戍协议卡片渲染：赛季统计卡 / 单局详情卡 / 组队战报 / 战绩列表卡。
+"""卫戍协议的资源、字体、赛季统计、战绩列表和组队战报。"""
 
-资源与图标来自森空岛 garrison resource 接口：
-- 赛季背景/LOGO（bbs.hycdn.cn）
-- 盟约图标（白色单色，渲染时着色）
-- 分队头像（干员立绘）
-页眉右侧是可露希尔和游戏内的「卫戍专用」表情（emotes/），按战况换表情，旁边的气泡写结果和一句话。
-素材由 service 渲染前用 assets.prefetch 并发下好，这里优先读缓存；缺图时才逐张下载兜底。
-"""
 import json
 import sys
 import time
@@ -17,33 +10,22 @@ from io import BytesIO
 from pathlib import Path
 
 import httpx
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont
 
 from . import analysis, assets, emote
 from .bonds import active_bonds, equipment_ids
-from .render_support import validate_dimensions, wrap_text
+from .render_support import validate_dimensions
 
 # Keep the Chinese glyphs available in headless Linux containers as well as Windows.
 FONT_PATH = Path(__file__).resolve().parent / "fonts" / "NotoSansSC.ttf"
 GAME_TIMEZONE = timezone(timedelta(hours=8))
 
-# 卫戍协议官方视觉：深绿黑底 + 黄铜金，终端青呼应游戏内的卫戍专用表情
-BG = (11, 14, 13)
-HEADER = (8, 11, 10)
-PANEL = (20, 26, 24)
-PANEL2 = (26, 33, 30)
-BORDER = (43, 54, 49)
-BORDER_HI = (92, 82, 56)
-DIVIDER = (32, 40, 36)
-TEXT = (232, 236, 233)
-DIM = (143, 160, 154)
-GOLD = (201, 179, 126)
-GOLD_HI = (230, 211, 163)
-GREEN = (88, 199, 133)
-RED = (226, 96, 90)
-TEAL = (96, 190, 178)
-TERMINAL = (120, 232, 196)  # 表情的荧光青
-
+PANEL = (24, 26, 58)
+DIVIDER = (51, 55, 94)
+GOLD_HI = (255, 218, 66)
+GREEN = (87, 245, 210)
+RED = (255, 124, 162)
+TEAL = (144, 147, 255)
 
 
 # 随包字体是只含 GB2312 常用字、假名和符号的子集；charset.txt 列出它有的字。
@@ -51,9 +33,15 @@ TERMINAL = (120, 232, 196)  # 表情的荧光青
 CHARSET_PATH = FONT_PATH.with_name("charset.txt")
 FALLBACK_FONTS = (
     ("C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyhbd.ttc"),
-    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+    (
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    ),
     ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc"),
-    ("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc"),
+    (
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc",
+    ),
     ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
     ("/usr/share/fonts/wqy-microhei/wqy-microhei.ttc", "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc"),
     ("/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/PingFang.ttc"),
@@ -156,10 +144,9 @@ def fmt_date(ts, fmt="%m-%d %H:%M"):
 
 
 def duration_sec(record):
-    try:
-        return int(record["gameEndTs"]) - int(record["gameStartTs"])
-    except Exception:  # noqa: BLE001
+    if not record.get("gameStartTs") or not record.get("gameEndTs"):
         return 0
+    return analysis.duration(record)
 
 
 def fmt_dur(sec):
@@ -167,15 +154,6 @@ def fmt_dur(sec):
     if m < 60:
         return f"{m}分{s:02d}秒"
     return f"{m // 60}时{m % 60}分"
-
-
-def _cover(img, w, h):
-    scale = max(w / img.width, h / img.height)
-    nw, nh = int(img.width * scale) + 1, int(img.height * scale) + 1
-    img2 = img.resize((nw, nh), Image.LANCZOS)
-    left = (nw - w) // 2
-    top = (nh - h) // 2
-    return img2.crop((left, top, left + w, top + h))
 
 
 def _circle(img, size):
@@ -348,37 +326,6 @@ class WeishuRenderer:
             )
         return out
 
-    def _bond_layout(self, measure, record, max_width):
-        bonds = active_bonds(record, self.bonds, self.chars, self.version)
-        placements = []
-        x = y = 0
-        for bond in bonds:
-            label = cut(measure, bond.label, font(17, True), max_width - 58)
-            width = text_w(measure, label, font(17, True)) + 58
-            if x and x + width > max_width:
-                x = 0
-                y += 48
-            placements.append((x, y, width, bond.id, label))
-            x += width + 10
-        height = y + 42 if placements else 0
-        summary = f"{len(bonds)} 个激活"
-        if any(bond.roster_based for bond in bonds):
-            summary += " · 人数档按结算阵容估算"
-        return placements, height, summary
-
-    def _draw_bond_chips(self, img, draw, origin, placements):
-        for left, top, width, bond_id, label in placements:
-            x, y = origin[0] + left, origin[1] + top
-            draw.rounded_rectangle(
-                (x, y, x + width, y + 42), 10, fill=PANEL2, outline=BORDER_HI, width=1
-            )
-            icon = self._bond_icon(bond_id, 28)
-            if icon is not None:
-                img.paste(icon, (x + 8, y + 7), icon)
-            else:
-                draw.ellipse((x + 10, y + 9, x + 34, y + 33), fill=BORDER)
-            draw.text((x + 42, y + 9), label, font=font(17, True), fill=GOLD_HI)
-
     def _asset(self, url):
         if not url or not url.startswith("https://"):
             return None
@@ -406,10 +353,6 @@ class WeishuRenderer:
         self.images[url] = image
         return image
 
-    def _avatar(self, char_id, size):
-        image = self._asset((self.chars.get(char_id) or {}).get("avatarUrl"))
-        return _circle(image, size) if image is not None else None
-
     def _bond_icon(self, bond_id, size, color=GOLD_HI):
         img = self._asset((self.bonds.get(bond_id) or {}).get("iconUrl"))
         if img is None:
@@ -422,665 +365,341 @@ class WeishuRenderer:
             return None
         return _rounded(img, size, radius=int(size * 0.22))
 
-    # ---------- 页眉 / 页脚 ----------
-    def _header(self, img, draw, subtitle="", badge_text="", badge_color=GOLD, height=172,
-                mood=None, quip=""):
-        draw.rectangle((0, 0, img.width, height), fill=HEADER)
-        bg = self._asset(self.season_bg_url)
-        if bg is not None:
-            img.paste(_cover(bg, img.width, height), (0, 0))
-            overlay = Image.new("RGBA", (img.width, height), (5, 8, 7, 168))
-            img.paste(overlay, (0, 0), overlay)
-        lines = Image.new("RGBA", (img.width, height), (0, 0, 0, 0))
-        line_draw = ImageDraw.Draw(lines)
-        for ly in range(0, height, 4):
-            line_draw.line((0, ly, img.width, ly), fill=TERMINAL + (10,))
-        img.paste(lines, (0, 0), lines)
-        draw.rectangle((0, 0, img.width, 3), fill=GOLD)
-        logo = self._asset(self.season_logo_url)
-        if logo is not None:
-            lw = int(logo.width * 58 / logo.height)
-            logo_s = logo.resize((lw, 58), Image.LANCZOS)
-            img.paste(logo_s, (48, 40), logo_s)
-        else:
-            draw.text((48, 40), "卫戍协议 · 规程", font=font(40, True), fill=GOLD_HI)
-        if subtitle:
-            draw.text((50, 118), subtitle, font=font(16), fill=DIM)
-        face = emote.image(mood) if (mood and self.show_emote) else None
-        if face is not None:
-            self._emote(img, draw, face, height, badge_text, badge_color, quip)
-        elif badge_text:
-            f = font(19, True)
-            w = text_w(draw, badge_text, f) + 40
-            draw.rounded_rectangle(
-                (img.width - 48 - w, 56, img.width - 48, 106), 8,
-                fill=(12, 16, 14), outline=badge_color, width=2,
-            )
-            draw.text((img.width - 48 - w + 20, 68), badge_text, font=f, fill=badge_color)
-
-    def _emote(self, img, draw, face, height, title, color, text):
-        """页眉右侧：「全能的」可露希尔在终端屏幕里，官方表情从屏幕左下角冒出来表态；
-        再往左是气泡，写结果和一句话。"""
-        host = emote.image("closure")
-        if host is not None:
-            hx, hy = img.width - 36 - host.width, (height - host.height) // 2 + 2
-            img.paste(host, (hx, hy), host)
-            size = 86
-            fx, fy = hx - size // 2 + 6, height - size - 4
-            anchor_x, anchor_y = fx - 6, fy + size // 2
-        else:
-            size = 124
-            fx, fy = img.width - 48 - size, (height - size) // 2 + 4
-            anchor_x, anchor_y = fx - 16, fy + size // 2
-        art = face.resize((size, size), Image.LANCZOS) if face.width != size else face
-        img.paste(art, (fx, fy), art)
-        title_f, line_f = font(19, True), font(15)
-        lines = wrap_text(draw, text, line_f, 300)[:2] if text else ()
-        bubble_w = max([text_w(draw, title, title_f)] + [text_w(draw, x, line_f) for x in lines]) + 36
-        bubble_h = 22 + (28 if title else 0) + 22 * len(lines) + (2 if lines else 0)
-        right = anchor_x - 12
-        top = max(16, min(anchor_y - bubble_h // 2, height - bubble_h - 12))
-        left = right - bubble_w
-        draw.rounded_rectangle((left, top, right, top + bubble_h), 12, fill=PANEL, outline=BORDER_HI, width=1)
-        tail_y = min(max(anchor_y, top + 18), top + bubble_h - 18)
-        draw.polygon([(right - 1, tail_y - 9), (right + 12, tail_y), (right - 1, tail_y + 9)], fill=PANEL)
-        draw.line((right, tail_y - 9, right + 12, tail_y), fill=BORDER_HI, width=1)
-        draw.line((right + 12, tail_y, right, tail_y + 9), fill=BORDER_HI, width=1)
-        y = top + 11
-        if title:
-            draw.text((left + 18, y), title, font=title_f, fill=color)
-            y += 30
-        for row in lines:
-            draw.text((left + 18, y), row, font=line_f, fill=TERMINAL)
-            y += 22
-
-    def _chips(self, img, draw, x, y, labels, max_x, color=GOLD_HI, fill=PANEL2, size=17):
-        """一排圆角标签，放不下就换行，返回占用的高度。"""
-        f = font(size, True)
-        cx, cy = x, y
-        for label in labels:
-            w = text_w(draw, label, f) + 52
-            if cx > x and cx + w > max_x:
-                cx, cy = x, cy + 48
-            draw.rounded_rectangle((cx, cy, cx + w, cy + 40), 20, fill=fill, outline=BORDER_HI, width=1)
-            draw.text((cx + 16, cy + 9), "★", font=font(size - 2), fill=TEAL)
-            draw.text((cx + 36, cy + 8), label, font=f, fill=color)
-            cx += w + 10
-        return (cy - y + 40) if labels else 0
-
-    def _player_line(self, img, draw, y, player, extra="", width=None):
-        width = width or img.width
-        draw.rounded_rectangle((40, y, width - 40, y + 84), 12, fill=PANEL, outline=BORDER, width=1)
-        draw.rectangle((40, y, 46, y + 84), fill=GOLD)
-        avatar = self._asset(player.get("avatar_url"))
-        p_av = _circle(avatar, 54) if avatar is not None else None
-        if p_av is not None:
-            img.paste(p_av, (62, y + 15), p_av)
-            draw.ellipse((61, y + 14, 117, y + 70), outline=GOLD, width=2)
-        else:
-            av = Image.new("RGBA", (54, 54), (0, 0, 0, 0))
-            d = Draw(av)
-            d.ellipse((0, 0, 54, 54), fill=PANEL2, outline=GOLD, width=2)
-            d.text((16, 8), (player.get("nickname") or "博")[:1], font=font(24, True), fill=GOLD_HI)
-            img.paste(av, (62, y + 15), av)
-        draw.text((134, y + 12), player.get("nickname") or "博士", font=font(25, True), fill=TEXT)
-        draw.text(
-            (136, y + 50),
-            f"UID {player.get('uid', '')} · {player.get('channel', '官服')}"
-            + (f" · {extra}" if extra else ""),
-            font=font(16),
-            fill=DIM,
-        )
-
-    def _section(self, draw, y, text, right=""):
-        draw.rectangle((48, y + 8, 56, y + 26), fill=GOLD)
-        draw.text((66, y), text, font=font(24, True), fill=TEXT)
-        if right:
-            draw.text(
-                (66 + text_w(draw, text, font(24, True)) + 16, y + 8),
-                right,
-                font=font(16),
-                fill=DIM,
-            )
-
-    def _footer(self, draw, img, y, source="森空岛 · 卫戍协议战绩接口"):
-        draw.line((40, y, img.width - 40, y), fill=BORDER, width=1)
-        brand = "可露希尔的卫戍终端"
-        draw.text((48, y + 16), brand, font=font(15, True), fill=GOLD)
-        draw.text(
-            (48 + text_w(draw, brand, font(15, True)) + 14, y + 16),
-            f"数据来源：{source}", font=font(15), fill=DIM,
-        )
-        draw.text(
-            (img.width - 360, y + 16),
-            f"生成于 {datetime.now(GAME_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S')}",
-            font=font(14),
-            fill=DIM,
-        )
-
-    # ---------- 统计卡 ----------
     def render_stats_card(self, player, records) -> bytes:
+        from . import terminal_ui as ui
+
         info = analysis.summary(records)
-        total, success, fail = info["total"], info["wins"], info["losses"]
-        win_rate = info["win_rate"] * 100
-        durs = [duration_sec(r) for r in records]
-        max_dur = max(durs) if durs else 0
-        band_cnt = Counter(r.get("bandId") for r in records)
-        band_rows = []
-        for bid, cnt in band_cnt.most_common(5):
-            wins = sum(1 for r in records if r.get("bandId") == bid and self.is_success(r))
-            band_rows.append((bid, self.band_label(bid), cnt, wins / cnt * 100 if cnt else 0))
-        bond_layers = defaultdict(list)
-        for r in records:
-            for b in r.get("bondInfo") or []:
-                if b.get("activate") and int(b.get("layer") or 0) > 0:
-                    bond_layers[b.get("bondId")].append(int(b.get("layer") or 0))
-        bond_rows = sorted(
-            ((bid, self.bond_name(bid), sum(v) / len(v), len(v)) for bid, v in bond_layers.items()),
-            key=lambda x: -x[2],
-        )[:5]
-        diff_cnt = Counter(self.diff_label(r) for r in records)
-        mode_cnt = Counter(self.mode_label(r) for r in records)
-        achs = analysis.achievements(records, self.boss_names)
-        series = analysis.trophy_series(records)
-        today = datetime.now(GAME_TIMEZONE).date()
-        weeks = analysis.calendar(records, today, weeks=20)
-        rows = records[:6]
-
-        width = 1200
-        band_h = 46 + max(1, len(band_rows)) * 52 + 18
-        bond_h = 46 + max(1, len(bond_rows)) * 50 + 14
-        table_h = 46 + (len(rows) + 1) * 50 + 12
-        trend_h = 46 + 250 + 22
-        calendar_h = 46 + 300 + 22
-        ach_rows = (len(achs) + 3) // 4
-        ach_h = 46 + ach_rows * 78 + 14
-        height = 172 + 104 + 176 + 132 + trend_h + calendar_h + ach_h
-        height += band_h + 22 + bond_h + 22 + table_h + 70
-        img = Image.new("RGB", (width, height), BG)
-        draw = Draw(img)
+        total = info["total"]
         mood = emote.for_rate(info["win_rate"], total)
-        self._header(
-            img, draw, f"STRONGHOLD PROTOCOL · {self.season_label()}",
-            f"本赛季胜率 {win_rate:.0f}%", GOLD_HI, mood=mood,
-            quip=emote.line(mood, f"{player.get('uid')}:{total}:{info['last_end']}"),
+        p = ui.Sheet(self, "赛季总览   /   OVERVIEW")
+        p.header(
+            "赛季统计",
+            f"胜率  {info['win_rate']:.1%}     /     {info['wins']} 胜   {info['losses']} 负",
+            mood,
+            emote.line(mood, f"{player.get('uid')}:{total}:{info['last_end']}"),
         )
-        y = 172 + 18
-        self._player_line(
-            img, draw, y, player, f"当前奖杯 {info['current_trophy']} · 最高 {info['best_trophy']}", width
-        )
-        y += 104
-
-        streak = f"{info['streak']} 连{'胜' if info['streak_win'] else '败'}" if info["streak"] >= 2 else ""
-        stats = [
-            ("总场次", str(total), streak or "协同 + 单人模拟", TEAL),
-            ("成功 / 中断", f"{success} / {fail}", f"胜率 {win_rate:.1f}%", GREEN),
-            ("平均时长", f"{info['avg_duration'] / 60:.1f} 分", f"最长 {max_dur / 60:.0f} 分", GOLD),
-            ("平均击杀", f"{info['avg_kills']:.0f}", f"最高 {info['max_kills']}", RED),
-        ]
-        card_w = (width - 80 - 3 * 14) / 4
-        for i, (label, value, sub, color) in enumerate(stats):
-            x0 = 40 + i * (card_w + 14)
-            draw.rounded_rectangle((x0, y, x0 + card_w, y + 156), 12, fill=PANEL, outline=BORDER, width=1)
-            draw.rectangle((x0, y, x0 + card_w, y + 4), fill=color)
-            draw.text((x0 + 20, y + 20), label, font=font(18), fill=DIM)
-            draw.text((x0 + 20, y + 52), value, font=font(40, True), fill=GOLD_HI if color == GOLD else TEXT)
-            draw.text((x0 + 20, y + 112), sub, font=font(16), fill=color)
-        y += 176
-
-        draw.rounded_rectangle((40, y, width - 40, y + 112), 12, fill=PANEL, outline=BORDER, width=1)
-        draw.text((62, y + 14), "难度分布", font=font(15), fill=DIM)
-        draw.text(
-            (62, y + 40),
-            cut(draw, " · ".join(f"{k} {v} 场" for k, v in diff_cnt.most_common(5)), font(17), 620),
-            font=font(17),
-            fill=TEXT,
-        )
-        draw.text((720, y + 14), "模式分布", font=font(15), fill=DIM)
-        draw.text(
-            (720, y + 40),
-            cut(draw, " · ".join(f"{k} {v} 场" for k, v in mode_cnt.most_common()), font(17), 400),
-            font=font(17),
-            fill=TEXT,
-        )
-        draw.text(
-            (62, y + 76),
-            f"Boss 击杀累计 {info['boss_kills']} / {info['boss_total']} · 总击杀 {info['total_kills']}"
-            f" · 奖杯区间 {info['lowest_trophy']} → {info['best_trophy']}",
-            font=font(16),
-            fill=DIM,
-        )
-        y += 132
-
-        self._section(draw, y, "奖杯走势", f"{len(series)} 局")
-        self._trend(img, draw, 40, y + 46, width - 80, 250, series)
-        y += trend_h
-
-        played_days = sum(1 for column in weeks for day in column if day.games)
-        self._section(draw, y, "对局日历", f"最近 20 周 · 出战 {played_days} 天")
-        self._calendar(draw, 40, y + 46, width - 80, 300, weeks, records)
-        y += calendar_h
-
-        self._section(draw, y, "成就", f"已获得 {sum(a.earned for a in achs)} / {len(achs)}")
-        self._achievements(draw, 40, y + 46, width - 80, achs)
-        y += ach_h
-
-        self._section(draw, y, "常用分队", "TOP 5")
-        y += 46
-        max_cnt = max((c for _, _, c, _ in band_rows), default=1)
-        for i, (bid, name, cnt, wr) in enumerate(band_rows):
-            ry = y + i * 52
-            draw.rounded_rectangle((40, ry, width - 40, ry + 46), 10, fill=PANEL, outline=BORDER, width=1)
-            icon = self._band_icon(bid, 40)
-            if icon is not None:
-                img.paste(icon, (52, ry + 3), icon)
-                tx = 104
-            else:
-                tx = 62
-            draw.text((tx, ry + 11), cut(draw, name, font(19, True), 330), font=font(19, True), fill=TEXT)
-            bar_w = int(340 * cnt / max_cnt) if max_cnt else 0
-            draw.rectangle((tx + 360, ry + 18, tx + 360 + max(bar_w, 6), ry + 28), fill=GOLD)
-            info_text = f"{cnt} 场 · 胜率 {wr:.0f}%"
-            draw.text((width - 60 - text_w(draw, info_text, font(17)), ry + 12), info_text, font=font(17), fill=GOLD_HI)
-        y += band_h - 46
-
-        self._section(draw, y, "常用盟约", "平均叠层")
-        y += 46
-        max_layer = max((v for _, _, v, _ in bond_rows), default=1)
-        if not bond_rows:
-            draw.text((64, y + 10), "本赛季还没有激活过盟约", font=font(17), fill=DIM)
-        for i, (bid, name, avg, cnt) in enumerate(bond_rows):
-            ry = y + i * 50
-            draw.rounded_rectangle((40, ry, width - 40, ry + 44), 10, fill=PANEL, outline=BORDER, width=1)
-            icon = self._bond_icon(bid, 34)
-            if icon is not None:
-                img.paste(icon, (52, ry + 5), icon)
-                tx = 100
-            else:
-                tx = 62
-            draw.text((tx, ry + 10), cut(draw, name, font(19, True), 190), font=font(19, True), fill=TEXT)
-            bar_w = int(540 * avg / max_layer) if max_layer else 0
-            draw.rectangle((tx + 230, ry + 17, tx + 230 + max(bar_w, 6), ry + 27), fill=TEAL)
-            info_text = f"层数 {avg:.0f} · {cnt} 局"
-            draw.text((width - 60 - text_w(draw, info_text, font(17)), ry + 11), info_text, font=font(17), fill=GOLD_HI)
-        y += bond_h - 46
-
-        self._section(draw, y, "最近对局", f"最近 {len(rows)} 局 / 共 {total} 局")
-        y += 46
-        self._record_table(draw, y, width, rows, 50)
-        self._footer(draw, img, height - 62)
-        return _png(img)
-
-    def _record_table(self, draw, y, width, rows, row_h):
-        draw.rounded_rectangle(
-            (40, y, width - 40, y + (len(rows) + 1) * row_h + 8), 12, fill=PANEL, outline=BORDER, width=1
-        )
-        heads = ["时间", "模式", "难度", "结果", "分队", "击杀", "奖杯", "时长"]
-        xs = [58, 175, 290, 450, 570, 770, 870, 965]
-        for i, h in enumerate(heads):
-            draw.text((xs[i], y + 14 + (row_h - 50) // 2), h, font=font(16, True), fill=DIM)
-        for i, r in enumerate(rows):
-            ry = y + row_h * (i + 1)
-            draw.line((58, ry - 4, width - 58, ry - 4), fill=DIVIDER, width=1)
-            ok = self.is_success(r)
-            delta = self.trophy_delta(r)
-            vals = [
-                fmt_date(r.get("gameEndTs")),
-                self.mode_label(r),
-                self.diff_label(r),
-                "成功" if ok else "中断",
-                self.band_label(r.get("bandId")),
-                str(r.get("killCnt") or 0),
-                ("+" if delta >= 0 else "") + str(delta),
-                fmt_dur(duration_sec(r)),
+        p.identity(player, f"当前奖杯  {info['current_trophy']}     /     最高  {info['best_trophy']}")
+        p.facts(
+            [
+                ("总场次", total),
+                ("平均时长", f"{info['avg_duration'] / 60:.1f} 分"),
+                ("平均击杀", f"{info['avg_kills']:.0f}"),
+                ("领袖击杀", f"{info['boss_kills']} / {info['boss_total']}"),
             ]
-            for j, v in enumerate(vals):
-                color = TEXT
-                if j == 3:
-                    color = GREEN if ok else RED
-                elif j == 6:
-                    color = GREEN if delta >= 0 else RED
-                elif j == 0:
-                    color = DIM
-                draw.text(
-                    (xs[j], ry + 8 + (row_h - 50) // 2),
-                    cut(draw, v, font(16), 190 if j == 4 else 120),
-                    font=font(16),
-                    fill=color,
-                )
+        )
+        streak = f"{info['streak']} 连{'胜' if info['streak_win'] else '败'}" if info["streak"] >= 2 else ""
+        for i, (title, values) in enumerate(
+            [("难度", map(self.diff_label, records)), ("模式", map(self.mode_label, records))]
+        ):
+            p.stripe(i, 55)
+            p.t(62, 28, title, 22, ui.CYAN)
+            p.t(
+                153,
+                28,
+                "     ".join(f"{name}  {n} 局" for name, n in Counter(values).most_common(5)) or "暂无",
+                22,
+                w=990,
+            )
+        longest = max(map(duration_sec, records), default=0)
+        p.section("奖杯走势", f"{info['lowest_trophy']} — {info['best_trophy']}     {streak}")
+        self._trend(p, analysis.trophy_series(records))
+        weeks = analysis.calendar(records, datetime.now(GAME_TIMEZONE).date(), weeks=20)
+        p.section("对局日历", "最近 20 周")
+        self._calendar(p, weeks, records)
+        achs = analysis.achievements(records, self.boss_names)
+        p.section("赛季成就", f"已获得  {sum(a.earned for a in achs)} / {len(achs)}")
+        for j in range(0, len(achs), 4):
+            p.row(110)
+            for i, ach in enumerate(achs[j : j + 4]):
+                x = 40 + i * 283
+                color = ui.GOLD if ach.earned else ui.DIM
+                p.rect(x, 0, 271, 100, ui.ALT if ach.earned else ui.PANEL)
+                if ach.earned:
+                    ui.glint(p.d, x + 29, 32, 16, color)
+                else:
+                    p.t(x + 29, 32, "?", 22, color, a="m")
+                p.t(x + 55, 32, ach.name, 24, color, 208)
+                p.t(x + 16, 72, (ach.detail if ach.earned else "") or ach.hint, 18, ui.DIM, 242)
+        bands = Counter(r.get("bandId") for r in records)
+        band_rows = []
+        for key, n in bands.most_common(5):
+            wins = sum(self.is_success(r) for r in records if r.get("bandId") == key)
+            band_rows.append((key, n, f"{n} 局     胜率  {wins / n:.0%}"))
+        layers = defaultdict(list)
+        for r in records:
+            for b in r.get("bondInfo") or ():
+                if b.get("activate") and int(b.get("layer") or 0) > 0:
+                    layers[b.get("bondId")].append(int(b["layer"]))
+        bonds = sorted(((k, sum(v) / len(v), len(v)) for k, v in layers.items()), key=lambda v: -v[1])
+        bond_rows = [(k, avg, f"{n} 局     平均  {avg:.0f} 层") for k, avg, n in bonds[:5]]
+        for title, rows, icon, name, color, extra in [
+            ("常用分队", band_rows, self._band_icon, self.band_label, ui.GOLD, "按出战场次"),
+            ("常用盟约", bond_rows, self._bond_icon, self.bond_name, ui.CYAN, "按平均叠层"),
+        ]:
+            p.section(title, extra + "   /   TOP 5")
+            if not rows:
+                p.note("本赛季还没有相关记录")
+            for i, (key, value, detail) in enumerate(rows):
+                p.stripe(i, 62)
+                p.blit(icon(key, 50), 53, 6, 50)
+                p.t(124, 31, name(key), 23, w=348)
+                p.rect(495, 25, 343, 12, ui.LINE)
+                p.rect(495, 25, round(343 * value / rows[0][1]), 12, color)
+                p.t(1136, 31, detail, 22, ui.WHITE, 287, "r")
+        p.section("最近对局", f"最近 {min(6, total)} 局   /   共 {total} 局")
+        self._record_table(p, records[:6])
+        p.note(
+            f"最长单局  {fmt_dur(longest)}       最高击杀  {info['max_kills']}       累计击杀  {info['total_kills']}"
+        )
+        return p.finish()
 
-    def _trend(self, img, draw, x, y, w, h, series):
-        """奖杯折线：横轴按对局先后等距排列，标出最高点和当前值。"""
-        draw.rounded_rectangle((x, y, x + w, y + h), 12, fill=PANEL, outline=BORDER, width=1)
+    def _trend(self, p, series):
+        from . import terminal_ui as ui
+
         if len(series) < 2:
-            draw.text((x + 24, y + h // 2 - 12), "对局还太少，画不出走势", font=font(17), fill=DIM)
+            p.note("对局还太少，画不出走势")
             return
-        left, right, top, bottom = x + 78, x + w - 40, y + 40, y + h - 44
+        p.row(288, p.panel)
         values = [v for _, v in series]
         low, high = min(values), max(values)
         pad = max(10, (high - low) * 0.12)
         low, high = low - pad, high + pad
+
+        def y(value):
+            return 224 - round(183 * (value - low) / (high - low))
+
         step = _nice_step((high - low) / 4)
         tick = (int(low // step) + 1) * step
         while tick < high:
-            ty = bottom - (tick - low) / (high - low) * (bottom - top)
-            draw.line((left, ty, right, ty), fill=DIVIDER, width=1)
-            label = str(int(tick))
-            draw.text((left - 12 - text_w(draw, label, font(14)), ty - 10), label, font=font(14), fill=DIM)
+            p.rect(116, y(tick), 906, 1, ui.LINE)
+            p.t(105, y(tick), int(tick), 18, p.dim, 82, "r")
             tick += step
         n = len(series)
-        points = [
-            (left + i * (right - left) / (n - 1), bottom - (v - low) / (high - low) * (bottom - top))
-            for i, (_, v) in enumerate(series)
-        ]
-        layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-        ImageDraw.Draw(layer).polygon([(left, bottom), *points, (right, bottom)], fill=TEAL + (46,))
-        img.paste(layer, (0, 0), layer)
-        draw.line(points, fill=TEAL, width=3, joint="curve")
+        points = [(116 + round(i * 906 / (n - 1)), y(v)) for i, v in enumerate(values)]
+        mask = Image.new("L", p.img.size, 0)
+        ImageDraw.Draw(mask).polygon([(116, 224), *points, (1022, 224)], fill=86)
+        p.img.paste(ui.gradient(1200, 288, "#00e6ff", ui.BLUE), (0, 0), mask)
+        p.d.line(points, fill=ui.MINT, width=5, joint="curve")
         if n <= 40:
-            for px, py in points:
-                draw.ellipse((px - 3, py - 3, px + 3, py + 3), fill=PANEL, outline=TEAL, width=2)
+            for x, py in points:
+                p.d.ellipse((x - 4, py - 4, x + 4, py + 4), ui.PANEL, ui.MINT, 2)
         peak = max(range(n), key=lambda i: (values[i], i))
-        px, py = points[peak]
-        draw.ellipse((px - 7, py - 7, px + 7, py + 7), fill=GOLD)
-        label = f"最高 {values[peak]}"
-        label_w = text_w(draw, label, font(15, True))
-        lx = min(max(px - label_w / 2, left), right - label_w)
-        draw.text((lx, py - 30), label, font=font(15, True), fill=GOLD_HI)
-        if peak != n - 1:
-            px, py = points[-1]
-            draw.ellipse((px - 6, py - 6, px + 6, py + 6), fill=PANEL, outline=GOLD, width=3)
-            label = f"当前 {values[-1]}"
-            # 折线从左下方上来就把字放在点的左上，从左上方下来就放左下，避开线
-            rising = points[-2][1] > py
-            draw.text(
-                (px - text_w(draw, label, font(14)) - 12, py - 30 if rising else py + 10),
-                label, font=font(14), fill=DIM,
-            )
+        x, py = points[peak]
+        ui.glint(p.d, x, py, 14, ui.GOLD)
+        p.t(min(max(x, 184), 949), py - 28, f"最高  {values[peak]}", 21, ui.GOLD, 152, "m")
+        p.t(1096, points[-1][1] - 14, "当前", 18, p.dim, 106, "m")
+        p.t(1096, points[-1][1] + 16, values[-1], 28, p.accent, 108, "m", 900)
         for i in sorted({0, n // 2, n - 1}):
-            label = fmt_date(series[i][0], "%m-%d")
-            lx = points[i][0] - text_w(draw, label, font(14)) / 2
-            draw.text((min(max(lx, left - 20), right - 30), bottom + 12), label, font=font(14), fill=DIM)
+            p.t(points[i][0], 257, fmt_date(series[i][0], "%m-%d"), 19, p.dim, a="m")
 
-    def _calendar(self, draw, x, y, w, h, weeks, records):
-        """按天的出战格子：颜色深浅是场次，绿是胜多、红是败多、铜色是胜负持平。"""
-        draw.rounded_rectangle((x, y, x + w, y + h), 12, fill=PANEL, outline=BORDER, width=1)
-        cell, gap = 30, 6
-        gx, gy = x + 64, y + 50
-        for row, name in ((0, "一"), (2, "三"), (4, "五"), (6, "日")):
-            draw.text((x + 30, gy + row * (cell + gap) + 4), name, font=font(14), fill=DIM)
-        last_month = None
-        for c, column in enumerate(weeks):
-            cx = gx + c * (cell + gap)
-            month = column[0].day.month
-            if month != last_month:
-                draw.text((cx, y + 18), f"{month}月", font=font(14), fill=DIM)
-                last_month = month
-            for r, day in enumerate(column):
-                cy = gy + r * (cell + gap)
-                draw.rounded_rectangle((cx, cy, cx + cell, cy + cell), 6, fill=_day_color(day))
-        days = [day for column in weeks for day in column if day.games]
-        best_run = run = 0
-        for column in weeks:
-            for day in column:
+    def _calendar(self, p, weeks, records):
+
+        p.row(320, p.panel)
+        for row, name in enumerate("一二三四五六日"):
+            p.t(64, 64 + 36 * row, name, 18, p.dim, a="m")
+        last = None
+        run = best = days = most = 0
+        for c, col in enumerate(weeks):
+            x = 94 + c * 36
+            if col[0].day.month != last:
+                last = col[0].day.month
+                p.t(x, 24, f"{last}月", 17, p.dim)
+            for i, day in enumerate(col):
                 run = run + 1 if day.games else 0
-                best_run = max(best_run, run)
+                best = max(run, best)
+                days += bool(day.games)
+                most = max(most, day.games)
+                p.rect(x, 49 + i * 36, 30, 30, _day_color(day))
         weekday = Counter(analysis.local_time(r).weekday() for r in records)
-        names = "一二三四五六日"
-        info_x = gx + len(weeks) * (cell + gap) + 36
-        facts = [
-            ("出战天数", f"{len(days)} 天"),
-            ("最长连打", f"{best_run} 天"),
-            ("最爱周几", f"周{names[weekday.most_common(1)[0][0]]}" if weekday else "—"),
-            ("最多一天", f"{max((d.games for d in days), default=0)} 局"),
-        ]
-        for i, (label, value) in enumerate(facts):
-            fy = y + 26 + i * 52
-            draw.text((info_x, fy), label, font=font(14), fill=DIM)
-            draw.text((info_x, fy + 20), value, font=font(19, True), fill=TEXT)
-        lx, ly = info_x, y + h - 42
-        for label, color in (("胜多", _mix(GREEN, 0.8)), ("持平", _mix(TEAL, 0.8)), ("败多", _mix(RED, 0.8))):
-            draw.rounded_rectangle((lx, ly, lx + 18, ly + 18), 4, fill=color)
-            draw.text((lx + 24, ly - 1), label, font=font(14), fill=DIM)
-            lx += 74
+        fav = "周" + "一二三四五六日"[weekday.most_common(1)[0][0]] if weekday else "—"
+        for i, (name, value) in enumerate(
+            [
+                ("出战天数", f"{days} 天"),
+                ("最长连打", f"{best} 天"),
+                ("最爱周几", fav),
+                ("最多一天", f"{most} 局"),
+            ]
+        ):
+            p.t(850, 48 + 54 * i, name, 21, p.dim)
+            p.t(1136, 48 + 54 * i, value, 26, p.text, 166, "r")
+        for i, (name, color) in enumerate([("胜多", GREEN), ("持平", TEAL), ("败多", RED)]):
+            p.rect(850 + i * 105, 268, 18, 18, color)
+            p.t(876 + i * 105, 277, name, 19, p.dim)
 
-    def _achievements(self, draw, x, y, w, achs):
-        per_row, gap = 4, 12
-        tile_w = (w - gap * (per_row - 1)) / per_row
-        for i, ach in enumerate(achs):
-            tx = x + (i % per_row) * (tile_w + gap)
-            ty = y + (i // per_row) * 78
-            draw.rounded_rectangle(
-                (tx, ty, tx + tile_w, ty + 66), 12,
-                fill=PANEL2 if ach.earned else PANEL, outline=BORDER_HI if ach.earned else BORDER, width=1,
-            )
-            cx, cy = tx + 33, ty + 33
-            if ach.earned:
-                draw.ellipse((cx - 19, cy - 19, cx + 19, cy + 19), fill=GOLD)
-                draw.text((cx, cy), "★", font=font(20, True), fill=BG, anchor="mm")
-            else:
-                draw.ellipse((cx - 19, cy - 19, cx + 19, cy + 19), outline=BORDER_HI, width=2)
-                draw.text((cx, cy), "?", font=font(18, True), fill=BORDER_HI, anchor="mm")
-            draw.text((tx + 62, ty + 10), ach.name, font=font(17, True), fill=GOLD_HI if ach.earned else DIM)
-            sub = ach.detail if (ach.earned and ach.detail) else ach.hint
-            draw.text((tx + 62, ty + 37), cut(draw, sub, font(13), tile_w - 74), font=font(13), fill=DIM)
+    def _record_table(self, p, rows):
+        from . import terminal_ui as ui
 
-    # ---------- 单局详情卡 ----------
+        p.heads(
+            [
+                (60, "序号"),
+                (145, "时间"),
+                (310, "模式 / 难度"),
+                (540, "结果"),
+                (675, "分队"),
+                (922, "击杀"),
+                (1005, "奖杯"),
+                (1090, "用时"),
+            ]
+        )
+        for i, r in enumerate(rows):
+            p.stripe(i, 84)
+            ok = self.is_success(r)
+            delta = self.trophy_delta(r)
+            color = ui.MINT if ok else ui.ROSE
+            p.rect(40, 0, 5, 84, color)
+            p.t(84, 42, f"{i + 1:02}", 26, p.dim, 62, "m")
+            p.t(145, 27, fmt_date(r.get("gameEndTs"), "%m-%d"), 24, w=129)
+            p.t(145, 59, fmt_date(r.get("gameEndTs"), "%H:%M"), 20, p.dim)
+            p.t(310, 27, self.mode_label(r), 22, w=206)
+            p.t(310, 59, self.diff_label(r), 19, p.dim, 206)
+            p.rect(525, 21, 83, 43, color)
+            p.t(567, 42, "成功" if ok else "中断", 22, ui.NIGHT, a="m", bold=900)
+            name = self.band_label(r.get("bandId")).split(" · ", 1)
+            for j, part in enumerate(name):
+                p.t(
+                    646,
+                    42 if len(name) == 1 else 26 + 32 * j,
+                    part,
+                    22 if not j else 19,
+                    p.text if not j else p.dim,
+                    254,
+                )
+            p.t(945, 42, r.get("killCnt") or 0, 23, w=78, a="m")
+            p.t(1029, 42, f"{delta:+}", 24, ui.MINT if delta >= 0 else ui.ROSE, 82, "m", 900)
+            sec = max(0, duration_sec(r))
+            p.t(1121, 42, f"{sec // 60:02}:{sec % 60:02}", 19, p.text, 72, "m")
+        if not rows:
+            p.note("还没有对局记录")
+
+    def render_list_card(self, player, records, limit=10) -> bytes:
+        from . import terminal_ui as ui
+
+        rows = records[:limit]
+        passed = sum(map(self.is_success, rows))
+        rate = passed / len(rows) if rows else 0
+        mood = emote.for_rate(rate, len(rows))
+        p = ui.Sheet(self, "对局回放   /   HISTORY", style="air")
+        p.header(
+            "最近战绩",
+            f"最近 {len(rows)} 局     /     通过率  {rate:.0%}",
+            mood,
+            emote.line(mood, f"{player.get('uid')}:list:{len(records)}"),
+        )
+        p.identity(player, f"本赛季  {len(records)} 局")
+        p.facts(
+            [
+                ("通过", passed),
+                ("中断", len(rows) - passed),
+                ("总击杀", sum(int(r.get("killCnt") or 0) for r in rows)),
+                ("奖杯变化", f"{sum(map(self.trophy_delta, rows)):+}"),
+            ]
+        )
+        self._record_table(p, rows)
+        return p.finish()
+
     def render_match_card(self, player, record, highlights=(), quip="", losing_streak=0) -> bytes:
         from .match_styles import render_random
 
         return render_random(self, player, record, highlights, quip, losing_streak)
 
-    # ---------- 同局多人组队战报 ----------
     def render_multi_match_card(self, players_records, highlights=None, quip="") -> bytes:
-        records = [record for _, record in players_records]
-        width = 1400
-        meta_h = 96
-        measure = Draw(Image.new("RGB", (1, 1)))
-        bond_layouts = [self._bond_layout(measure, record, width - 128) for record in records]
-        panel_heights = [max(330, 302 + height) for _, height, _ in bond_layouts]
-        first_rec = records[0]
-        killed_names = []
-        for b in first_rec.get("acBossInfo") or []:
-            if b.get("isKilled"):
-                killed_names.append(analysis.boss_name(self.boss_names, b)[0])
-        boss_strip_h = 40 if killed_names else 0
-        height = 172 + 18 + meta_h + boss_strip_h + sum(panel_heights) + 76
-        img = Image.new("RGB", (width, height), BG)
-        draw = Draw(img)
-        ok_all = all(self.is_success(r) for r in records)
-        ok_any = any(self.is_success(r) for r in records)
-        badge = "组队成功" if ok_all else ("组队中断" if not ok_any else "部分成功")
-        badge_color = GREEN if ok_all else (RED if not ok_any else GOLD)
-        first = records[0]
-        mood = emote.for_team(sum(self.is_success(r) for r in records), len(records))
-        self._header(
-            img,
-            draw,
-            f"{fmt_date(first.get('gameEndTs'), '%Y-%m-%d %H:%M')} · {self.season_label()} · {len(records)} 人同局",
-            badge,
-            badge_color,
-            mood=mood,
-            quip=quip or emote.line(mood, first.get("sceneId") or first.get("gameEndTs")),
+        from . import terminal_ui as ui
+
+        first = players_records[0][1]
+        size = len(players_records)
+        wins = sum(self.is_success(r) for _, r in players_records)
+        mood = emote.for_team(wins, size)
+        title = "组队成功" if wins == size else "部分成功" if wins else "组队中断"
+        p = ui.Sheet(self, f"{size} 人同局   /   CO-OP", style="air")
+        p.header(
+            title,
+            f"{self.diff_label(first)}     /     {self.mode_label(first)}     /     {fmt_date(first.get('gameEndTs'))}",
+            mood,
+            quip or emote.line(mood, first.get("sceneId") or first.get("gameEndTs")),
         )
-        highlights = highlights or [()] * len(records)
-
-        y = 172 + 18
-        # 公共信息条
-        draw.rounded_rectangle((40, y, width - 40, y + meta_h - 16), 12, fill=PANEL, outline=BORDER, width=1)
-        draw.rectangle((40, y, 46, y + meta_h - 16), fill=GOLD)
-        boss_killed = sum(1 for b in first.get("acBossInfo") or [] if b.get("isKilled"))
-        boss_total = len(first.get("acBossInfo") or [])
-        meta = [
-            ("难度", self.diff_label(first)),
-            ("模式", self.mode_label(first)),
-            ("时长", fmt_dur(duration_sec(first))),
-            ("Boss 击杀", f"{boss_killed} / {boss_total}"),
-            ("对局ID", str(first.get("sceneId") or "-")[:14]),
-        ]
-        cx = 64
-        for label, value in meta:
-            draw.text((cx, y + 14), label, font=font(14), fill=DIM)
-            draw.text((cx, y + 40), cut(draw, value, font(19, True), 150), font=font(19, True), fill=TEXT)
-            cx += 186
-        y += meta_h
-        if killed_names:
-            draw.rounded_rectangle((40, y, width - 40, y + 34), 10, fill=PANEL2, outline=BORDER_HI, width=1)
-            draw.text(
-                (64, y + 7),
-                cut(draw, "击杀 Boss：" + "、".join(killed_names), font(16), width - 160),
-                font=font(16),
-                fill=GOLD_HI,
-            )
-            y += boss_strip_h
-
-        # 每人一块
-        for (player, record), (bond_chips, _, summary), panel_h, marks in zip(
-            players_records, bond_layouts, panel_heights, highlights, strict=True
-        ):
-            top = y
-            y += panel_h
-            ok = self.is_success(record)
-            delta = self.trophy_delta(record)
-            draw.rounded_rectangle((40, top, width - 40, top + panel_h - 16), 14, fill=PANEL, outline=BORDER, width=1)
-            draw.rectangle((40, top, 46, top + panel_h - 16), fill=GREEN if ok else RED)
-            # 头像
-            avatar = self._asset(player.get("avatar_url"))
-            p_av = _circle(avatar, 76) if avatar is not None else None
-            px, py = 64, top + 18
-            if p_av is not None:
-                img.paste(p_av, (px, py), p_av)
-                draw.ellipse((px - 1, py - 1, px + 77, py + 77), outline=GOLD, width=2)
-            else:
-                draw.ellipse((px, py, px + 76, py + 76), fill=PANEL2, outline=GOLD, width=2)
-                draw.text((px + 24, py + 18), (player.get("nickname") or "博")[:1], font=font(30, True), fill=GOLD_HI)
-            draw.text((px + 92, py + 2), cut(draw, player.get("nickname") or "博士", font(24, True), 300), font=font(24, True), fill=TEXT)
-            draw.text((px + 94, py + 34), f"UID {player.get('uid', '')} · {player.get('channel', '官服')}", font=font(15), fill=DIM)
-            draw.text((px + 94, py + 56), cut(draw, self.band_label(record.get("bandId")), font(17), 330), font=font(17), fill=GOLD_HI)
-            # 结果和奖杯
-            draw.text((px + 470, py + 2), "模拟成功" if ok else "模拟中断", font=font(22, True), fill=GREEN if ok else RED)
-            draw.text(
-                (px + 470, py + 36),
-                f"奖杯 {record.get('trophyBefore')} → {record.get('trophyAfter')}（{'+' if delta >= 0 else ''}{delta}）",
-                font=font(17),
-                fill=GOLD if delta >= 0 else RED,
-            )
-            # 数据
-            stats = [
-                ("击杀", str(record.get("killCnt") or 0)),
-                ("同步", str(record.get("syncCnt") or 0)),
-                ("金币", str(record.get("coinCost") or 0)),
-                ("回合", str(record.get("passRound") or 0)),
-                ("时长", fmt_dur(duration_sec(record))),
+        bosses = first.get("acBossInfo") or []
+        p.facts(
+            [
+                ("通过人数", f"{wins} / {size}"),
+                ("时长", fmt_dur(duration_sec(first))),
+                ("领袖击杀", f"{sum(bool(b.get('isKilled')) for b in bosses)} / {len(bosses)}"),
+                ("对局 ID", str(first.get("sceneId") or "-")[:14]),
             ]
-            sx = px + 470
-            sy = py + 76
-            for label, value in stats:
-                draw.text((sx, sy), label, font=font(13), fill=DIM)
-                draw.text((sx, sy + 20), value, font=font(17, True), fill=TEXT)
-                sx += 120
-            # 这个人的本局高光，靠右
-            hx = width - 64
-            for mark in reversed(list(marks)[:3]):
-                f = font(15, True)
-                w = text_w(draw, mark, f) + 40
-                hx -= w
-                draw.rounded_rectangle((hx, py + 2, hx + w, py + 34), 16, fill=PANEL2, outline=BORDER_HI, width=1)
-                draw.text((hx + 12, py + 8), "★", font=font(13), fill=TEAL)
-                draw.text((hx + 28, py + 7), mark, font=f, fill=GOLD_HI)
-                hx -= 8
-
-            # 阵容（紧凑头像行）
-            members = self.squad_members(record)
-            mx, my = 64, top + 146
-            draw.text((mx, top + 118), f"阵容 {len(members)}", font=font(14), fill=DIM)
-            for i, m in enumerate(members[:10]):
-                cell = mx + i * 128
-                avi = self._avatar(m["char_id"], 48)
-                if avi is not None:
-                    img.paste(avi, (cell, my), avi)
-                    draw.ellipse((cell, my, cell + 48, my + 48), outline=GOLD, width=1)
-                else:
-                    draw.ellipse((cell, my, cell + 48, my + 48), fill=PANEL2, outline=GOLD, width=1)
-                draw.text((cell, my + 54), cut(draw, m["name"], font(12), 100), font=font(12), fill=TEXT)
-                lv = f"Lv{m['level']}" if m.get("level") is not None else ""
-                if int(m.get("merge_level") or 0) >= 1:
-                    lv += " 合体"
-                draw.text((cell, my + 70), lv, font=font(11), fill=GOLD_HI)
-
-            # 盟约
-            bx, by = 64, top + 244
-            draw.text((bx, by), f"盟约 · {summary}", font=font(14), fill=DIM)
-            self._draw_bond_chips(img, draw, (bx, by + 26), bond_chips)
-
-        self._footer(draw, img, height - 62)
-        return _png(img)
-
-    # ---------- 战绩列表卡 ----------
-    def render_list_card(self, player, records, limit=10) -> bytes:
-        rows = records[:limit]
-        passed = sum(1 for r in rows if self.is_success(r))
-        failed = len(rows) - passed
-        pass_rate = passed / len(rows) * 100 if rows else 0
-        width = 1200
-        height = 172 + 100 + 76 + 40 + (len(rows) + 1) * 54 + 70
-        img = Image.new("RGB", (width, height), BG)
-        draw = Draw(img)
-        mood = emote.for_rate(passed / len(rows) if rows else 0, len(rows))
-        self._header(
-            img,
-            draw,
-            f"共 {len(records)} 局 · 显示最近 {len(rows)} 局 · {self.season_label()}",
-            f"最近通过率 {pass_rate:.0f}%",
-            GOLD_HI,
-            mood=mood,
-            quip=emote.line(mood, f"{player.get('uid')}:list:{len(records)}"),
         )
-        y = 172 + 14
-        self._player_line(img, draw, y, player)
-        y += 100
-        # 通过次数汇总
-        draw.rounded_rectangle((40, y, width - 40, y + 62), 12, fill=PANEL, outline=BORDER, width=1)
-        draw.rectangle((40, y, 46, y + 62), fill=GOLD)
-        draw.text((64, y + 10), f"最近 {len(rows)} 局", font=font(16), fill=DIM)
-        draw.text((64, y + 32), f"通过 {passed} 次", font=font(22, True), fill=GREEN)
-        draw.text((220, y + 34), f"失败 {failed} 次", font=font(18), fill=RED)
-        draw.text((360, y + 34), f"通过率 {pass_rate:.0f}%", font=font(18), fill=GOLD_HI)
-        draw.text(
-            (560, y + 34),
-            f"总击杀 {sum(int(r.get('killCnt') or 0) for r in rows)}",
-            font=font(18),
-            fill=DIM,
-        )
-        y += 76
-        draw.rounded_rectangle((40, y, width - 40, y + (len(rows) + 1) * 54 + 8), 12, fill=PANEL, outline=BORDER, width=1)
-        heads = ["时间", "模式", "难度", "结果", "分队", "击杀", "奖杯", "时长"]
-        xs = [58, 175, 290, 450, 570, 770, 870, 965]
-        for i, h in enumerate(heads):
-            draw.text((xs[i], y + 16), h, font=font(16, True), fill=DIM)
-        for i, r in enumerate(rows):
-            ry = y + 54 * (i + 1)
-            draw.line((58, ry - 4, width - 58, ry - 4), fill=DIVIDER, width=1)
+        for start in range(0, len(bosses), 2):
+            p.row(112)
+            for j, b in enumerate(bosses[start : start + 2]):
+                x = 40 + j * 568
+                name, hidden = analysis.boss_name(self.boss_names, b)
+                ok = b.get("isKilled")
+                p.rect(x, 0, 552, 100, "#252654" if ok else "#3e203d")
+                if name != analysis.UNKNOWN_BOSS:
+                    p.blit(ui.artwork(ui.MEDIA / "boss" / (name + ".png")), x, 0, 100)
+                p.t(x + 119, 32, name, 24, w=420, bold=900)
+                p.t(
+                    x + 119,
+                    73,
+                    ("已击败" if ok else "未击败") + ("     /     隐藏领袖" if hidden else ""),
+                    21,
+                    ui.MINT if ok else ui.ROSE,
+                )
+        for i, ((player, r), marks) in enumerate(zip(players_records, highlights or [()] * size, strict=True)):
             ok = self.is_success(r)
-            delta = self.trophy_delta(r)
-            vals = [
-                fmt_date(r.get("gameEndTs")),
-                self.mode_label(r),
-                self.diff_label(r),
-                "成功" if ok else "中断",
-                self.band_label(r.get("bandId")),
-                str(r.get("killCnt") or 0),
-                ("+" if delta >= 0 else "") + str(delta),
-                fmt_dur(duration_sec(r)),
-            ]
-            for j, v in enumerate(vals):
-                color = TEXT
-                if j == 3:
-                    color = GREEN if ok else RED
-                elif j == 6:
-                    color = GREEN if delta >= 0 else RED
-                elif j == 0:
-                    color = DIM
-                draw.text((xs[j], ry + 10), cut(draw, v, font(16), 190 if j == 4 else 120), font=font(16), fill=color)
-        self._footer(draw, img, height - 62)
-        return _png(img)
+            color = ui.MINT if ok else ui.ROSE
+            p.section(
+                f"P{i + 1:02}    " + ("模拟成功" if ok else "模拟中断"), self.band_label(r.get("bandId"))
+            )
+            p.row(108, p.panel)
+            p.face(player, 47, 18, 72, color)
+            p.t(139, 35, player.get("nickname") or "博士", 28, w=440, bold=900)
+            p.t(139, 76, f"UID {player.get('uid', '')}   /   {player.get('channel', '官服')}", 20, p.dim, 441)
+            p.t(
+                1156,
+                35,
+                f"奖杯   {r.get('trophyBefore', '—')}  →  {r.get('trophyAfter', '—')}    {self.trophy_delta(r):+}",
+                28,
+                color,
+                532,
+                "r",
+                900,
+            )
+            p.t(1156, 77, "   /   ".join(list(marks)[:3]), 20, ui.GOLD, 552, "r")
+            p.facts(
+                [
+                    (s, r.get(key) or 0)
+                    for s, key in [
+                        ("击杀", "killCnt"),
+                        ("同步", "syncCnt"),
+                        ("金币", "coinCost"),
+                        ("回合", "passRound"),
+                    ]
+                ]
+                + [("用时", fmt_dur(duration_sec(r)))]
+            )
+            members = self.squad_members(r)
+            for offset in range(0, len(members), 8):
+                p.row(193)
+                for j, m in enumerate(members[offset : offset + 8]):
+                    lv = f"Lv.{m['level']}" if m.get("level") is not None else ""
+                    merged = m["merge_level"] > 0
+                    p.tile(
+                        40 + j * 141,
+                        0,
+                        133,
+                        m["char_id"],
+                        m["name"],
+                        lv + ("  合体" if merged else ""),
+                        color=ui.GOLD if merged else color,
+                        h=105,
+                    )
+            bonds = active_bonds(r, self.bonds, self.chars, self.version)
+            note = "   /   人数档按结算阵容估算" if any(b.roster_based for b in bonds) else ""
+            p.row(57, p.panel)
+            p.t(46, 28, f"阵容  {len(members)} 人     /     激活盟约  {len(bonds)} 个" + note, 21, p.dim, 1108)
+            for offset in range(0, len(bonds), 3):
+                p.row(64, p.panel)
+                for j, b in enumerate(bonds[offset : offset + 3]):
+                    x = 48 + j * 375
+                    p.blit(self._bond_icon(b.id, 46), x, 7, 46)
+                    p.t(x + 58, 30, b.label, 21, ui.GOLD, 298)
+        return p.finish()
