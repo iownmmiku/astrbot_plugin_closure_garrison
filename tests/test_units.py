@@ -732,14 +732,17 @@ def test_quiet_hours_hold_pushes_then_send_one_digest():
                     service, sent = make_service(store, push_quiet_hours=f"{quiet[0]}-{quiet[1]}")
                     service.client = HistoryClient(games)
                     store.save(binding("u", since=start - 60, season="act3autochess"))
+                    from unittest.mock import patch
+                    with patch.object(store_mod.time, "time", return_value=start - 60):
+                        store.set_push(store_mod.Chat(9, 1, 77), True)
                     await service.poll_once()
-                    assert len(sent) == expected, (quiet, len(sent))
+                    assert len(sent) == expected * 2, (quiet, len(sent))
                     if expected:
                         chat, text, image = sent[0]
                         assert text.startswith("卫戍协议 · 免打扰时段") and "博士u：3 局 2 胜，奖杯" in text, text
                         assert image[:4] == b"\x89PNG"
                         await service.poll_once()
-                        assert len(sent) == 1, "汇总过的局不再单独播报"
+                        assert [row[0].group_id for row in sent] == [None, 77], "各会话只汇总一次"
         finally:
             service_mod.asyncio.sleep = original_sleep
     asyncio.run(run())
@@ -829,8 +832,11 @@ def test_expired_credentials_notify_once_in_the_right_place_after_quiet_hours():
                 for b in (in_group, friend, rebound, blocked):
                     store.save(b)
                 store.set_disabled(9, 88, {"推送"})
+                store.set_push(store_mod.Chat(9, 1, 88), True)
+                store.set_push(store_mod.Chat(9, 2, 77), True)
 
                 await service.poll_once()
+                assert not store.subscriptions()
                 assert calls == [], "免打扰时段内先不提醒"
                 assert all(not store.get(store_mod.Chat(9, u)).push for u in (1, 2, 3, 4)), "失效的人播报都关掉"
                 store.save(store_mod.Binding(**{**rebound.__dict__, "cred": "cred-new", "push": False}))
@@ -1373,6 +1379,102 @@ def test_terminal_wiki_keeps_percentage_sequences_together():
     lines = list(insight.GarrisonCards._paragraph(draw, text, face, 294))
     assert "".join(lines) == text and values in lines[-1]
     assert all(renderer.text_w(draw, line, face) <= 294 for line in lines)
+
+
+def test_migrate_only_active_destinations_and_do_not_resurrect_them():
+    import sqlite3
+    from contextlib import closing
+
+    with tempfile.TemporaryDirectory() as root:
+        directory = Path(root)
+        with closing(sqlite3.connect(directory / "bindings.sqlite3")) as old, old:
+            old.execute("""CREATE TABLE bindings (
+                bot_id INTEGER, user_id INTEGER, cred TEXT NOT NULL, uid TEXT NOT NULL,
+                nickname TEXT, channel TEXT, season TEXT, friend INTEGER, push INTEGER,
+                push_group INTEGER, since INTEGER, revision INTEGER, last_push INTEGER,
+                PRIMARY KEY (bot_id, user_id))""")
+            old.executemany("INSERT INTO bindings VALUES (9, ?, 'test', 'u', '博士', '', 's', 0, ?, ?, 10, 22, ?)",
+                            [(1, 1, 77, 31), (2, 1, None, 32), (3, 0, 88, 33)])
+        store = astr_store.AstrStore(directory)
+        store.touch_member(9, 88, 1)
+        assert [(b.user_id, b.push_group, b.since, b.revision, b.last_push) for b in store.subscriptions()] == [
+            (1, 77, 10, 22, 31), (2, None, 10, 22, 32)]
+        assert not store.group_bindings(9, 88)[0].push
+        for target in store.subscriptions():
+            store.set_push(target.destination, False)
+        assert not astr_store.AstrStore(directory).subscriptions()
+
+
+def test_each_push_target_has_its_own_start_revision_and_last_delivery():
+    from unittest.mock import patch
+
+    tmp, store = make_store()
+    with tmp:
+        service, _ = make_service(store)
+        store.save(binding())
+        a, b, private = (store_mod.Chat(9, 1, group) for group in (77, 88, None))
+        with patch.object(store_mod.time, "time", return_value=10):
+            store.set_push(a, True)
+        before = store.get(a)
+        store.set_push(a, True)
+        assert store.get(a) == before
+        with patch.object(store_mod.time, "time", return_value=20):
+            store.set_push(b, True)
+        assert store.stats()["subscriptions"] == 3 and store.stats()["push"] == 1
+        store.record_delivery((9, "group:77", "s", "a"), [before], 25)
+        assert [store.get(t).last_push for t in (a, b, private)] == [25, 0, 0]
+        store.set_push(a, False)
+        assert not service._current(before) and store.get(b).push and store.get(private).push
+        with patch.object(store_mod.time, "time", return_value=30):
+            store.set_push(a, True)
+        assert not service._current(before) and store.get(a).revision != before.revision
+        store.record_delivery((9, "group:77", "s", "old"), [before], 40)
+        assert store.get(a).last_push == 0
+        store.set_season(store.get(store_mod.Chat(9, 1, 99)), "next")
+        assert store.get(a).season == "act3autochess"
+        store.set_season(store.get(b), "next", cutoff=24)
+        assert [(store.get(t).season, store.get(t).since) for t in (a, b, private)] == [
+            ("next", 30), ("next", 24), ("next", 24)]
+        store.save(dataclasses.replace(binding(), bot_id=10))
+        store.save(binding("200", user=2))
+        store.remove(b)
+        assert {t.destination.owner for t in store.subscriptions()} == {(10, 1), (9, 2)}
+
+
+def test_push_block_and_send_failures_are_local_to_one_group():
+    from unittest.mock import patch
+
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            service, _ = make_service(store)
+            store.save(binding())
+            a, b = store_mod.Chat(9, 1, 77), store_mod.Chat(9, 1, 88)
+            store.set_push(a, True)
+            store.set_push(b, True)
+            store.set_disabled(9, 77, {"推送"})
+            calls = []
+
+            async def send(chat, text, image, mention=None):
+                calls.append(chat.group_id)
+                if chat == b and calls.count(88) == 1:
+                    raise RuntimeError("mock")
+
+            async def history(_):
+                return {}, "act3autochess", [rec(1, NOW + 600)]
+
+            service.send = send
+            service._history = history
+            with patch.object(service_mod.asyncio, "sleep"), patch.object(service, "_render", return_value=b"png"):
+                await service.poll_once()
+                assert calls == [None, 88], calls
+                assert store.get(a).last_push == store.get(b).last_push == 0
+                store.set_disabled(9, 77, set())
+                await service.poll_once()
+                assert calls == [None, 88, 88] and store.get(b).last_push > 0, calls
+                await service.poll_once()
+                assert calls == [None, 88, 88], calls
+    asyncio.run(run())
 
 
 if __name__ == "__main__":
