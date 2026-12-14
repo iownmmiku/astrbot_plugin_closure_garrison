@@ -33,14 +33,21 @@ class Binding:
     season: str
     friend: bool
     push: bool
-    push_group: int | None
-    since: int
-    revision: int
+    push_group: int | None = None
+    since: int = 0
+    revision: int = 0
     last_push: int = 0
 
     @property
     def destination(self) -> Chat:
         return Chat(self.bot_id, self.user_id, self.push_group)
+
+
+# 绑定资料只存一份。群号为正整数，0 标记本人的好友私聊。
+ACCOUNT_COLUMNS = "b.bot_id, b.user_id, b.cred, b.uid, b.nickname, b.channel, b.season, b.friend"
+SESSION_COLUMNS = f"""{ACCOUNT_COLUMNS}, s.group_id IS NOT NULL AS push, NULLIF(s.group_id, 0) AS push_group,
+    COALESCE(s.since, 0) AS since, COALESCE(s.revision, 0) AS revision, COALESCE(s.last_push, 0) AS last_push"""
+SESSION_OWNER = "s.bot_id=b.bot_id AND s.user_id=b.user_id"
 
 
 GROUP_COLUMNS = {
@@ -104,6 +111,21 @@ class WeishuStore:
                     PRIMARY KEY (bot_id, user_id)
                 );
             """)
+            # 建表和导入在同一个事务里。表已存在时不再看旧开关，避免取消订阅后重启又恢复。
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='push_subscriptions'").fetchone():
+                conn.execute("""
+                    CREATE TABLE push_subscriptions (
+                        bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL, group_id INTEGER NOT NULL,
+                        since INTEGER NOT NULL, revision INTEGER NOT NULL, last_push INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (bot_id, user_id, group_id)
+                    )
+                """)
+                conn.execute("""
+                    INSERT INTO push_subscriptions (bot_id, user_id, group_id, since, revision, last_push)
+                    SELECT bot_id, user_id, COALESCE(push_group, 0), since, revision, COALESCE(last_push, 0)
+                    FROM bindings WHERE push=1
+                """)
             # 老版本建的 group_settings 没有日报和禁用指令这几列，补上
             existing = {row["name"] for row in conn.execute("PRAGMA table_info(group_settings)")}
             for name, declaration in GROUP_COLUMNS.items():
@@ -117,39 +139,89 @@ class WeishuStore:
             yield conn
 
     def get(self, chat: Chat) -> Binding | None:
+        """账号共用，开关、起算时间和上次播报只取当前会话。"""
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT * FROM bindings WHERE bot_id=? AND user_id=?", chat.owner
+                f"""SELECT {SESSION_COLUMNS} FROM bindings b
+                    LEFT JOIN push_subscriptions s ON {SESSION_OWNER} AND s.group_id=?
+                    WHERE b.bot_id=? AND b.user_id=?""",
+                (chat.group_id or 0, *chat.owner),
             ).fetchone()
         return Binding(**row) if row else None
 
     def list_users(self, bot_id: int) -> list[Binding]:
         with self.connect() as conn:
-            return [
-                Binding(**r)
-                for r in conn.execute(
-                    "SELECT * FROM bindings WHERE bot_id=? ORDER BY user_id", (bot_id,)
-                )
-            ]
+            rows = conn.execute(
+                f"""SELECT {ACCOUNT_COLUMNS}, EXISTS(SELECT 1 FROM push_subscriptions s WHERE {SESSION_OWNER}) AS push
+                    FROM bindings b WHERE b.bot_id=? ORDER BY b.user_id""", (bot_id,),
+            ).fetchall()
+        return [Binding(**row) for row in rows]
 
     def subscriptions(self) -> list[Binding]:
         with self.connect() as conn:
-            return [Binding(**r) for r in conn.execute("SELECT * FROM bindings WHERE push=1")]
+            rows = conn.execute(
+                f"""SELECT {SESSION_COLUMNS} FROM push_subscriptions s JOIN bindings b ON {SESSION_OWNER}
+                    ORDER BY s.bot_id, s.user_id, s.group_id"""
+            ).fetchall()
+        return [Binding(**row) for row in rows]
 
     def save(self, binding: Binding) -> None:
+        """首次绑定或更换凭证。新账号不继承旧账号的订阅。"""
         with self.connect() as conn:
             conn.execute(
-                """
-                INSERT OR REPLACE INTO bindings
-                (bot_id,user_id,cred,uid,nickname,channel,season,friend,push,push_group,since,revision,last_push)
-                VALUES (:bot_id,:user_id,:cred,:uid,:nickname,:channel,:season,:friend,:push,
-                        :push_group,:since,:revision,:last_push)
-            """,
+                """INSERT OR REPLACE INTO bindings
+                (bot_id, user_id, cred, uid, nickname, channel, season, friend, push)
+                VALUES (:bot_id, :user_id, :cred, :uid, :nickname, :channel, :season, :friend, 0)""",
                 asdict(binding),
             )
+            conn.execute("DELETE FROM push_subscriptions WHERE bot_id=? AND user_id=?", binding.destination.owner)
+            if binding.push:
+                self._subscribe(conn, binding.destination, binding.since, binding.revision, binding.last_push)
+
+    @staticmethod
+    def _subscribe(conn, chat: Chat, since: int, revision: int, last_push: int = 0) -> None:
+        conn.execute(
+            """INSERT INTO push_subscriptions (bot_id, user_id, group_id, since, revision, last_push)
+               VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (bot_id, user_id, group_id) DO NOTHING""",
+            (*chat.owner, chat.group_id or 0, since, revision, last_push),
+        )
+
+    def set_push(self, chat: Chat, enabled: bool) -> None:
+        with self.connect() as conn:
+            if enabled:
+                self._subscribe(conn, chat, int(time.time()), time.time_ns())
+            else:
+                conn.execute(
+                    "DELETE FROM push_subscriptions WHERE bot_id=? AND user_id=? AND group_id=?",
+                    (*chat.owner, chat.group_id or 0),
+                )
+
+    def expire_subscriptions(self, binding: Binding) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """DELETE FROM push_subscriptions WHERE bot_id=? AND user_id=?
+                   AND EXISTS (SELECT 1 FROM bindings WHERE bot_id=? AND user_id=? AND cred=?)""",
+                (*binding.destination.owner, *binding.destination.owner, binding.cred),
+            )
+
+    def set_season(self, binding: Binding, season: str, *, cutoff: int | None = None) -> None:
+        """已订阅账号的赛季切换由轮询统一推进，手动查询不能抢先覆盖。"""
+        with self.connect() as conn:
+            updated = conn.execute(
+                f"""UPDATE bindings AS b SET season=? WHERE bot_id=? AND user_id=? AND cred=?
+                    AND (season='' OR ? IS NOT NULL OR NOT EXISTS (
+                        SELECT 1 FROM push_subscriptions s WHERE {SESSION_OWNER}))""",
+                (season, *binding.destination.owner, binding.cred, cutoff),
+            )
+            if updated.rowcount and cutoff is not None:
+                conn.execute(
+                    "UPDATE push_subscriptions SET since=MAX(since, ?) WHERE bot_id=? AND user_id=?",
+                    (cutoff, *binding.destination.owner),
+                )
 
     def remove(self, chat: Chat) -> None:
         with self.connect() as conn:
+            conn.execute("DELETE FROM push_subscriptions WHERE bot_id=? AND user_id=?", chat.owner)
             conn.execute("DELETE FROM bindings WHERE bot_id=? AND user_id=?", chat.owner)
             conn.execute("DELETE FROM hidden_users WHERE bot_id=? AND user_id=?", chat.owner)
 
@@ -167,8 +239,9 @@ class WeishuStore:
         with self.connect() as conn:
             conn.execute("INSERT OR IGNORE INTO deliveries VALUES (?, ?, ?, ?)", key)
             conn.executemany(
-                "UPDATE bindings SET last_push=? WHERE bot_id=? AND user_id=? AND revision=?",
-                [(timestamp, b.bot_id, b.user_id, b.revision) for b in bindings],
+                """UPDATE push_subscriptions SET last_push=?
+                   WHERE bot_id=? AND user_id=? AND group_id=? AND revision=?""",
+                [(timestamp, b.bot_id, b.user_id, b.push_group or 0, b.revision) for b in bindings],
             )
 
     # ---------- 对局存档 ----------
@@ -298,8 +371,9 @@ class WeishuStore:
         )
         with self.connect() as conn:
             rows = conn.execute(
-                f"""SELECT b.* FROM bindings b JOIN members m
+                f"""SELECT {SESSION_COLUMNS} FROM bindings b JOIN members m
                    ON m.bot_id=b.bot_id AND m.user_id=b.user_id
+                   LEFT JOIN push_subscriptions s ON {SESSION_OWNER} AND s.group_id=m.group_id
                    WHERE m.bot_id=? AND m.group_id=?{hidden} ORDER BY b.user_id""",
                 (bot_id, group_id),
             ).fetchall()
@@ -381,7 +455,8 @@ class WeishuStore:
         """各表的行数，诊断指令用；不含任何凭证。"""
         queries = {
             "bindings": "SELECT COUNT(*) FROM bindings",
-            "push": "SELECT COUNT(*) FROM bindings WHERE push=1",
+            "push": f"SELECT COUNT(*) FROM bindings b WHERE EXISTS (SELECT 1 FROM push_subscriptions s WHERE {SESSION_OWNER})",
+            "subscriptions": "SELECT COUNT(*) FROM push_subscriptions",
             "hidden": "SELECT COUNT(*) FROM hidden_users",
             "matches": "SELECT COUNT(*) FROM matches",
             "comments": "SELECT COUNT(*) FROM comments",
