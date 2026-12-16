@@ -104,6 +104,35 @@ def test_empty_records_everywhere():
     assert "还没有对局" in analysis.calibration([], {})
 
 
+def test_games_settled_days_later_do_not_skew_durations():
+    short, longer = rec(1, NOW), rec(2, NOW - 3600)
+    longer["gameStartTs"] = NOW - 3600 - 2400
+    left = rec(3, NOW - 7200)
+    left["gameStartTs"] = NOW - 7200 - (91 * 3600 + 60)  # 中途离开，91 小时后才结算
+    assert analysis.play_time(short) == 1200 and analysis.play_time(left) is None
+    s = analysis.summary([short, longer, left])
+    assert (s["avg_duration"], s["max_duration"], s["long_games"]) == (1800, 2400, 1)
+    empty = analysis.summary([])
+    assert (empty["avg_duration"], empty["max_duration"], empty["long_games"]) == (0.0, 0, 0)
+    assert renderer.duration_sec(rec(1, NOW, ms=True)) == 1200, "毫秒时间戳和秒一样算"
+    assert [renderer.fmt_dur(x) for x in (59, 3661, 91 * 3600 + 60)] == ["0分59秒", "1时1分", "3天19时"]
+    tmp, store = make_store()
+    with tmp:
+        service, _ = make_service(store)
+        assert "用时 20 分钟" in service._describe(short, {}, "act3autochess", [])
+        assert "中途离开过，91 小时后才结算" in service._describe(left, {}, "act3autochess", [])
+
+
+def test_match_card_header_names_the_version_the_match_was_played_in():
+    import httpx
+
+    resource = {"versionInfo": {"seasonId": "act3autochess", "versionId": "V3_1_1", "phaseName": "序列I"}}
+    with tempfile.TemporaryDirectory() as tmp, httpx.Client() as client:
+        c = cards.WeishuCards(Path(tmp), client, resource)
+        assert c.played_label({"versionId": "V3_1"}) == "V3_1", "旧版本的局不写成当前阶段"
+        assert c.played_label({"versionId": "V3_1_1"}) == c.played_label({}) == "序列I · V3_1_1"
+
+
 def test_records_without_end_time_are_ignored():
     broken = rec(1, NOW)
     broken["gameEndTs"] = None
@@ -502,6 +531,36 @@ def test_lineups_group_by_core_bonds():
     assert found[0].operators["op0"] == 1, "核心干员只数赢下的局"
     assert found[0].items["sword"] == 4 and found[0].bands["band_x"] == 1
     assert [x.games for x in found[1:]] == [1, 1], "不足 2 局的排在后面"
+
+
+def test_isomorph_carriers_count_toward_bonds_in_every_version_of_the_season():
+    bonds = importlib.import_module(f"{PKG}.bonds")
+    catalog = {"kjeragShip": {
+        "bondId": "kjeragShip", "name": "谢拉格", "bondType": 1, "activeCount": 3,
+        "effect": "<在场3名不同【谢拉格】干员>伤害提升\n<@ba.kw><在场6名不同【谢拉格】干员></>寒风",
+    }}
+    chars = {f"k{i}": {"charId": f"k{i}", "bonds": [{"bondId": "kjeragShip"}]} for i in range(2)}
+    chars.update({f"o{i}": {"charId": f"o{i}", "bonds": []} for i in range(6)})
+    iso, ice, hammer = "chess_item_6_03_e_a", "chess_item_4_10_e_b", "chess_item_1_01_e_a"
+    squad = [{"chessInfo": {"charId": f"k{i}"}, "equips": []} for i in range(2)]
+    squad += [{"chessInfo": {"charId": f"o{i}"}, "equips": [iso, ice]} for i in range(4)]
+    squad.append({"chessInfo": {"charId": "o4"}, "equips": [iso, ice, hammer]})  # 两件都能给盟约，不猜
+    squad.append({"chessInfo": {"charId": "o5"}, "equips": [ice]})  # 没带同构体
+
+    def label(record_version, version):
+        record = {"versionId": record_version, "chessSquad": squad,
+                  "bondInfo": [{"bondId": "kjeragShip", "activate": True, "layer": 120}]}
+        return [b.label for b in bonds.active_bonds(record, catalog, chars, version)]
+
+    season = "act3autochess"
+    assert label("V3_1_1", {"seasonId": season, "versionId": "V3_1_1"}) == ["谢拉格 Ⅱ · 6人 · 120层"], \
+        "序列I（V3_1_1）里带同构体的 4 人也算谢拉格"
+    assert label("V3_1", {"seasonId": season, "versionId": "V3_1"}) == ["谢拉格 Ⅱ · 6人 · 120层"]
+    assert label("V3_1_1", {"versionId": "V3_1_1"}) == ["谢拉格 Ⅱ · 6人 · 120层"], "没给赛季时按版本号认"
+    assert label("V4_1", {"seasonId": "act4autochess", "versionId": "V4_1"}) == ["谢拉格 Ⅰ · 120层"], \
+        "别的赛季不套这张对应表"
+    assert label("V3_1", {"seasonId": season, "versionId": "V3_1_1"}) == ["谢拉格 · 120层"], \
+        "旧版本的对局只写层数"
 
 
 # ---------- 免打扰、日报窗口、排名变化 ----------

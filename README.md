@@ -2,13 +2,13 @@
 
 AstrBot 插件：在 QQ 里扫码绑定森空岛，出图查看明日方舟「卫戍协议」的战绩。除了个人的赛季统计、战绩列表和单局详情，还有战绩分析、拿手阵容、博士名片、干员图鉴和卫戍百科；群里有排行榜、两人对比、周报和日报。新对局播报会说出这局的高光和排名变化，卡片页眉的可露希尔会配上卫戍专用表情点评一句，机器人在平常聊天里也能回答「我最近卫戍打得怎么样」。
 
-- 版本 0.1.9
+- 版本 0.1.10
 - 需要 AstrBot 4.10.0 或以上，只支持 OneBot v11（aiocqhttp）适配器
 - 依赖：httpx、Pillow、qrcode（见 `requirements.txt`）
 
 ## 安装
 
-AstrBot 面板 →「插件」→「从文件安装」，上传 `astrbot_plugin_closure_garrison-0.1.9.zip`，然后启用「可露希尔的卫戍终端」。
+AstrBot 面板 →「插件」→「从文件安装」，上传 `astrbot_plugin_closure_garrison-0.1.10.zip`，然后启用「可露希尔的卫戍终端」。
 
 如果装了别的同样响应 `/卫戍` 的插件，**不要同时启用**，否则一条指令会被处理两次。
 
@@ -182,10 +182,10 @@ AstrBot 面板 →「插件」→「从文件安装」，上传 `astrbot_plugin_
 ## 打包
 
 ```powershell
-& 'D:\AstrBot\backend\python\python.exe' -B -X utf8 tools/build_release.py v0.1.9
+& 'D:\AstrBot\backend\python\python.exe' -B -X utf8 tools/build_release.py v0.1.10
 ```
 
-在 `dist/` 里生成 `astrbot_plugin_closure_garrison-0.1.9.zip` 和 `SHA256SUMS.txt`。包里的文件取自这个标签（不写就是 HEAD），不含 `tests/`、`tools/`。文件顺序、时间戳（用提交时间）和权限都是固定的，同一个提交用同一个 Python 打出来的包一字不差，可以和发布页上的校验值对照。还没提交时可以加 `--worktree` 用工作区的文件先打一个自测。
+在 `dist/` 里生成 `astrbot_plugin_closure_garrison-0.1.10.zip` 和 `SHA256SUMS.txt`。包里的文件取自这个标签（不写就是 HEAD），不含 `tests/`、`tools/`。文件顺序、时间戳（用提交时间）和权限都是固定的，同一个提交用同一个 Python 打出来的包一字不差，可以和发布页上的校验值对照。还没提交时可以加 `--worktree` 用工作区的文件先打一个自测。
 
 ## 来源与授权
 

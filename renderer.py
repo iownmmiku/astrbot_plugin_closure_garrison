@@ -152,17 +152,16 @@ def fmt_date(ts, fmt="%m-%d %H:%M"):
 
 
 def duration_sec(record):
-    try:
-        return int(record["gameEndTs"]) - int(record["gameStartTs"])
-    except Exception:  # noqa: BLE001
-        return 0
+    return analysis.duration(record)
 
 
 def fmt_dur(sec):
     m, s = divmod(max(0, int(sec)), 60)
     if m < 60:
         return f"{m}分{s:02d}秒"
-    return f"{m // 60}时{m % 60}分"
+    if m < 24 * 60:
+        return f"{m // 60}时{m % 60}分"
+    return f"{m // 1440}天{m % 1440 // 60}时"  # 中途离开、隔天才结算的局
 
 
 def _cover(img, w, h):
@@ -271,6 +270,13 @@ class WeishuRenderer:
     def season_label(self) -> str:
         v = self.version
         return f"{v.get('phaseName') or '序列'} · {v.get('versionId') or ''}".strip(" ·")
+
+    def played_label(self, record) -> str:
+        """单局卡上的版本：不是当前版本打的局写它自己的版本号（森空岛只给当前版本的阶段名）。"""
+        played = str(record.get("versionId") or "")
+        if played and played != self.version.get("versionId"):
+            return played
+        return self.season_label()
 
     def mode_label(self, record) -> str:
         return analysis.mode_label(record)
@@ -559,8 +565,6 @@ class WeishuRenderer:
         info = analysis.summary(records)
         total, success, fail = info["total"], info["wins"], info["losses"]
         win_rate = info["win_rate"] * 100
-        durs = [duration_sec(r) for r in records]
-        max_dur = max(durs) if durs else 0
         band_cnt = Counter(r.get("bandId") for r in records)
         band_rows = []
         for bid, cnt in band_cnt.most_common(5):
@@ -611,7 +615,7 @@ class WeishuRenderer:
         stats = [
             ("总场次", str(total), streak or "协同 + 单人模拟", TEAL),
             ("成功 / 中断", f"{success} / {fail}", f"胜率 {win_rate:.1f}%", GREEN),
-            ("平均时长", f"{info['avg_duration'] / 60:.1f} 分", f"最长 {max_dur / 60:.0f} 分", GOLD),
+            ("平均时长", f"{info['avg_duration'] / 60:.1f} 分", f"最长 {info['max_duration'] / 60:.0f} 分", GOLD),
             ("平均击杀", f"{info['avg_kills']:.0f}", f"最高 {info['max_kills']}", RED),
         ]
         card_w = (width - 80 - 3 * 14) / 4
@@ -922,7 +926,7 @@ class WeishuRenderer:
         self._header(
             img,
             draw,
-            f"{fmt_date(record.get('gameEndTs'), '%Y-%m-%d %H:%M')} · {self.season_label()}",
+            f"{fmt_date(record.get('gameEndTs'), '%Y-%m-%d %H:%M')} · {self.played_label(record)}",
             "模拟成功" if ok else "模拟中断",
             GREEN if ok else RED,
             mood=mood,
@@ -1098,7 +1102,7 @@ class WeishuRenderer:
         self._header(
             img,
             draw,
-            f"{fmt_date(first.get('gameEndTs'), '%Y-%m-%d %H:%M')} · {self.season_label()} · {len(records)} 人同局",
+            f"{fmt_date(first.get('gameEndTs'), '%Y-%m-%d %H:%M')} · {self.played_label(first)} · {len(records)} 人同局",
             badge,
             badge_color,
             mood=mood,

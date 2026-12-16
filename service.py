@@ -786,13 +786,17 @@ class WeishuService:
             analysis.boss_name(BOSS_NAMES, b)[0] for b in record.get("acBossInfo") or () if b.get("isKilled")
         ]
         delta = analysis.trophy_delta(record)
+        played = analysis.play_time(record)
+        took = f"用时 {played // 60} 分钟" if played is not None else (
+            f"开局后中途离开过，{analysis.duration(record) // 3600} 小时后才结算"
+        )
         lines = [
             f"结果：{'模拟成功' if analysis.is_win(record) else '模拟中断'}",
             f"模式：{analysis.mode_label(record)}，难度：{analysis.difficulty_label(record, season)}",
             f"分队：{band.get('initiatorName') or ''} {band.get('name') or ''}".strip(),
             f"阵容：{'、'.join(squad) or '无记录'}",
             f"击杀 {analysis.number(record.get('killCnt'))}，回合 {analysis.number(record.get('passRound'))}，"
-            f"用时 {analysis.duration(record) // 60} 分钟，奖杯 {'+' if delta >= 0 else ''}{delta}",
+            f"{took}，奖杯 {'+' if delta >= 0 else ''}{delta}",
         ]
         if bosses:
             lines.append(f"击败 Boss：{'、'.join(bosses)}")

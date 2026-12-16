@@ -43,6 +43,7 @@ ACH_BONDS = 5  # 盟约大师：单局激活盟约数
 ACH_TEAM = 10  # 并肩作战：协同模拟局数
 ACH_NIGHT = (2, 5)  # 夜猫子：几点到几点（北京时间）
 ACH_DAILY_CLIMB = 200  # 一日千里：单日奖杯净涨
+LONGEST_PLAY = 3 * 3600  # 开局到结算超过这么久的局（中途离开、过几天才结算）不算进平均 / 最长时长
 
 # ---- 轮询分档：越久没打，越少去拉 ----
 ACTIVE_WINDOW = 2 * 3600  # 最近一局（或开启推送）在 2 小时内：按基础间隔
@@ -77,6 +78,12 @@ def duration(record: dict) -> int:
     if end > 10**12:
         end //= 1000
     return max(0, end - start)
+
+
+def play_time(record: dict) -> int | None:
+    """这局打了多久；开局到结算隔了 LONGEST_PLAY 以上的（中途离开过）返回 None，不参与平均和最长。"""
+    seconds = duration(record)
+    return seconds if seconds <= LONGEST_PLAY else None
 
 
 def newest_first(records) -> list[dict]:
@@ -157,7 +164,7 @@ def summary(records) -> dict:
     total = len(ordered)
     wins = sum(map(is_win, ordered))
     kills = [number(r.get("killCnt")) for r in ordered]
-    durations = [duration(r) for r in ordered]
+    durations = [t for r in ordered if (t := play_time(r)) is not None]
     trophies = [t for r in ordered if (t := trophy_after(r)) is not None]
     bosses = [b for r in ordered for b in r.get("acBossInfo") or ()]
     win_streak, streak_len = streak(ordered)
@@ -172,7 +179,9 @@ def summary(records) -> dict:
         "avg_kills": sum(kills) / total if total else 0.0,
         "max_kills": max(kills, default=0),
         "total_kills": sum(kills),
-        "avg_duration": sum(durations) / total if total else 0.0,
+        "avg_duration": sum(durations) / len(durations) if durations else 0.0,
+        "max_duration": max(durations, default=0),
+        "long_games": total - len(durations),  # 中途离开、隔很久才结算的局数
         "boss_kills": sum(1 for b in bosses if b.get("isKilled")),
         "boss_total": len(bosses),
         "streak_win": win_streak,

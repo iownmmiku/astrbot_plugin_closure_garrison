@@ -136,7 +136,8 @@ class GarrisonCards(WeishuCards):
             ("平均回合", f"{rounds:.1f}" if rounds is not None else "—", "每局到达的回合数", GOLD),
             ("平均击杀", f"{info['avg_kills']:.0f}", f"最高 {info['max_kills']}", RED),
             ("平均奖杯", signed_avg(avg_trophy), "每局奖杯变化", GOLD),
-            ("平均时长", f"{info['avg_duration'] / 60:.1f} 分", "从开局到结算", TEAL),
+            ("平均时长", f"{info['avg_duration'] / 60:.1f} 分",
+             f"不含中途离开的 {info['long_games']} 局" if info["long_games"] else "从开局到结算", TEAL),
         )
         tile_w = (width - 80 - 2 * 14) / 3
         for i, (label, value, sub, color) in enumerate(tiles):

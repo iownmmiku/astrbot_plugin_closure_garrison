@@ -14,7 +14,12 @@ _THRESHOLD = re.compile(
 )
 _ROMAN = ("Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "Ⅵ", "Ⅶ", "Ⅷ", "Ⅸ", "Ⅹ", "Ⅺ", "Ⅻ")
 
-# Base equipment IDs paired with 变形同构体 in 规程·序列Ⅰ. Both grades use the same bond.
+# 变形同构体 makes its carrier count as a member of the bond given by the other equipment it
+# carries. Pairs from ArknightsGameData activity_table, trapChessDataDict.*.giveBondId, keyed by
+# base equipment ID (both grades give the same bond); identical in every version of the season
+# so far (V3_1 规程·序列Ⅰ, V3_1_1 序列I).
+_TRANSFER_SEASON = "act3autochess"
+_TRANSFER_ITEM = "chess_item_6_03_e"
 _TRANSFER_BONDS = {
     "chess_item_1_01_e": "victoriaShip",
     "chess_item_1_02_e": "steadShip",
@@ -88,7 +93,7 @@ def _roster_counts(record, catalog, chars, use_transfers):
         affiliations = recorded or native[char_id].copy()
         if use_transfers and not recorded:
             items = {item_id.rpartition("_")[0] for item_id in equipment_ids(member)}
-            if "chess_item_6_03_e" in items:
+            if _TRANSFER_ITEM in items:
                 extra = {_TRANSFER_BONDS[item] for item in items if item in _TRANSFER_BONDS}
                 # A multi-slot loadout can contain several possible partners. Avoid guessing.
                 if len(extra) == 1:
@@ -98,6 +103,14 @@ def _roster_counts(record, catalog, chars, use_transfers):
             for bond_id in affiliations:
                 distinct[bond_id].add(char_id)
     return {key: len(ids) for key, ids in distinct.items()}, total, elites
+
+
+def _transfers_apply(version: dict) -> bool:
+    """The pairing table belongs to a season, not to one version: phases within it keep the pairs."""
+    season = version.get("seasonId")
+    if season:
+        return season == _TRANSFER_SEASON
+    return str(version.get("versionId") or "").startswith("V3_")
 
 
 def active_bonds(record: dict, catalog: dict, chars: dict, version: dict) -> list[ActiveBond]:
@@ -110,9 +123,7 @@ def active_bonds(record: dict, catalog: dict, chars: dict, version: dict) -> lis
         return []
     recorded_version = record.get("versionId")
     same_version = not recorded_version or recorded_version == version.get("versionId")
-    distinct, total, elites = _roster_counts(
-        record, catalog, chars, same_version and version.get("versionId") == "V3_1"
-    )
+    distinct, total, elites = _roster_counts(record, catalog, chars, same_version and _transfers_apply(version))
     result = []
     for bond_id, layer in sorted(activated.items(), key=lambda item: -item[1]):
         bond = catalog.get(bond_id) or {}
