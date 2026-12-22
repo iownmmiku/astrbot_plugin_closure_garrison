@@ -73,6 +73,16 @@ def _number(value: object) -> int:
         return 0
 
 
+def chess_grade(member: dict) -> int:
+    """自选棋子晋升后 mergeLevel 仍可能为 0，当前棋子编号能直接标识精锐。"""
+    grade = _number(member.get("mergeLevel"))
+    info = member.get("chessInfo") or {}
+    golden = info.get("goldenChessId")
+    if grade == 0 and isinstance(golden, str) and golden and member.get("chessId") == golden:
+        return 1
+    return grade
+
+
 def _roster_counts(record, catalog, chars, use_transfers):
     native: dict[str, set[str]] = defaultdict(set)
     for char_id, char in chars.items():
@@ -88,16 +98,17 @@ def _roster_counts(record, catalog, chars, use_transfers):
     for member in record.get("chessSquad") or ():
         info = member.get("chessInfo") or {}
         char_id = info.get("charId") or member.get("charId")
-        elites += _number(member.get("mergeLevel")) > 0
+        elites += chess_grade(member) > 0
         recorded = {bid for bid in info.get("bondIds") or () if isinstance(bid, str)}
-        affiliations = recorded or native[char_id].copy()
-        if use_transfers and not recorded:
+        affiliations = recorded or native[char_id]
+        if use_transfers:
             items = {item_id.rpartition("_")[0] for item_id in equipment_ids(member)}
             if _TRANSFER_ITEM in items:
                 extra = {_TRANSFER_BONDS[item] for item in items if item in _TRANSFER_BONDS}
                 # A multi-slot loadout can contain several possible partners. Avoid guessing.
                 if len(extra) == 1:
-                    affiliations.update(extra)
+                    # 转职只追加盟约，战绩已列出的同一盟约也只计一次。
+                    affiliations = native[char_id] | recorded | extra
         total.update(affiliations)
         if char_id:
             for bond_id in affiliations:

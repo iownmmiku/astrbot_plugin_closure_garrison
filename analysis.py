@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
-from .bonds import equipment_ids
+from .bonds import chess_grade, equipment_ids
 from .store import end_time
 
 GAME_TIMEZONE = timezone(timedelta(hours=8))
@@ -295,7 +295,7 @@ def achievements(records, boss_names: dict) -> list[Achievement]:
     all_elite = any(
         is_win(r)
         and len(r.get("chessSquad") or ()) >= ACH_ELITE_SQUAD
-        and all(number(m.get("mergeLevel")) > 0 for m in r.get("chessSquad") or ())
+        and all(chess_grade(m) > 0 for m in r.get("chessSquad") or ())
         for r in ordered
     )
     most_bonds = max(
@@ -384,7 +384,7 @@ def operator_stats(records) -> list[OperatorStat]:
             stat = stats.setdefault(char_id, OperatorStat(char_id, items=Counter()))
             stat.games += 1
             stat.wins += win
-            stat.elite += number(member.get("mergeLevel")) > 0
+            stat.elite += chess_grade(member) > 0
             stat.items.update(equipment_ids(member))
     return sorted(stats.values(), key=lambda s: (-s.games, -s.wins, s.char_id))
 
@@ -603,7 +603,7 @@ def operator_keys(record: dict) -> dict:
     for member in record.get("chessSquad") or ():
         char_id = (member.get("chessInfo") or {}).get("charId") or member.get("charId")
         if char_id:
-            found[char_id] = max(found.get(char_id, 0), int(number(member.get("mergeLevel")) > 0))
+            found[char_id] = max(found.get(char_id, 0), int(chess_grade(member) > 0))
     return found
 
 

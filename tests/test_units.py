@@ -478,6 +478,78 @@ def test_plugin_font_file_is_not_held_while_cards_render():
             renderer.font.cache_clear()
 
 
+def test_match_styles_choose_once_and_render_every_variant_offline():
+    from unittest.mock import patch
+
+    from PIL import Image
+
+    styles = importlib.import_module(f"{PKG}.match_styles")
+    assert len(styles.STYLES) == len(set(styles.STYLES)) == 4
+    squad = [{"charId": "char_618_acrbot", "mergeLevel": 1, "equips": ["a", "b"] * 3}]
+    bosses = [{"bossId": "boss_17", "isKilled": True}, {"bossId": "boss_9", "isKilled": False}]
+    record = rec(1, NOW, squad=squad, bosses=bosses, ms=True)
+    record["bondInfo"] = [{"bondId": "b", "activate": True, "layer": 202}]
+    resource = {
+        "chars": [{"charId": "char_618_acrbot", "name": "暴躁铁皮", "halfBodyUrl": "https://example.invalid/portrait"}],
+        "items": [{"itemId": "a", "name": "测试装备"}, {"itemId": "b", "name": "变形同构体"}],
+        "bonds": [{"bondId": "b", "name": "测试盟约"}],
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        # 不提供 HTTP 客户端，缓存中没有立绘时也不能在渲染阶段发请求。
+        card = cards.WeishuCards(Path(tmp), None, resource)
+        player = {"nickname": "博士䶮" * 12}
+        for cls in styles.STYLES:
+            model = cls(card, player, record)
+            assert len(model.members[0]["equips"]) == 6
+            assert model.pacts[0].layer == 202
+            assert dict(model.stats)["用时"] == "20:00"
+            with patch.object(styles, "choice", return_value=cls) as select:
+                png = card.render_match_card(player, record, ["三连胜", "奖杯新高 1001"], "测试点评")
+                select.assert_called_once_with(styles.STYLES)
+                with Image.open(BytesIO(png)) as image:
+                    assert image.format == "PNG" and image.width == 1200
+                    image.verify()
+            card.show_emote = False
+            empty = rec(2, NOW, ok=False, squad=[])
+            assert cls(card, player, empty, quip="隐藏点评").quip == ""
+            with patch.object(styles, "choice", return_value=cls):
+                with Image.open(BytesIO(card.render_match_card(player, empty, ["三连败"]))) as image:
+                    image.verify()
+            card.show_emote = True
+    renderer.release_fonts()
+
+
+def test_match_boss_portraits_follow_the_bundled_catalogue():
+    styles = importlib.import_module(f"{PKG}.match_styles")
+    with tempfile.TemporaryDirectory() as tmp:
+        card = cards.WeishuCards(Path(tmp), None, {})
+        report = styles.Terminal(card, {}, rec(1, NOW))
+        for key, info in card.boss_names.items():
+            name, hidden, icon, killed = report.boss({"bossId": key, "isKilled": True})
+            assert name == info["name"] and hidden == info["hidden"] and killed
+            assert icon.getbbox()
+        assert report.boss({"bossId": "boss_2", "isHidden": True})[1]
+        assert report.boss({"bossId": "unknown"}) == (analysis.UNKNOWN_BOSS, False, None, False)
+    renderer.release_fonts()
+
+
+def test_prefetch_uses_half_body_only_for_single_match():
+    assets = renderer.assets
+    resource = {
+        "chars": [{"charId": "c", "avatarUrl": "avatar", "halfBodyUrl": "portrait"}],
+        "items": [{"itemId": "a", "iconUrl": "item"}],
+        "bonds": [{"bondId": "b", "iconUrl": "bond"}],
+        "image": [{"backgroundPc": "bg", "logoPc": "logo"}],
+    }
+    record = {"chessSquad": [{"chessInfo": {"charId": "c"}, "equips": ["a"]}],
+              "bondInfo": [{"bondId": "b", "activate": True}]}
+    chars, items = assets.squad_ids([record])
+    args = dict(records=[record], char_ids=chars, item_ids=items, players=[{"avatar_url": "player"}], bonds=True)
+    shared = {"logo", "item", "bond", "player"}
+    assert assets.card_urls(resource, **args, portraits=True) == shared | {"portrait"}
+    assert assets.card_urls(resource, **args) == shared | {"avatar", "bg"}
+
+
 def test_cards_render_with_rare_name_empty_squad_and_help():
     import httpx
 
@@ -585,6 +657,40 @@ def test_isomorph_carriers_count_toward_bonds_in_every_version_of_the_season():
         "别的赛季不套这张对应表"
     assert label("V3_1", {"seasonId": season, "versionId": "V3_1_1"}) == ["谢拉格 · 120层"], \
         "旧版本的对局只写层数"
+
+
+def test_transfer_keeps_native_and_recorded_bonds_without_double_counting():
+    bonds = importlib.import_module(f"{PKG}.bonds")
+    version = {"seasonId": "act3autochess", "versionId": "V3_1_1"}
+    catalog = {bid: {"name": name, "activeCount": 2, "effect": f"<在场3名不同【{name}】干员>"}
+               for bid, name in (("arcaneShip", "奥术"), ("kjeragShip", "谢拉格"))}
+    chars = {"caster": {"bonds": [{"bondId": "arcaneShip"}]}}
+    carrier = {"chessInfo": {"charId": "caster"}, "equips": ["chess_item_6_03_e_a", "chess_item_4_10_e_b"]}
+    record = {**version, "bondInfo": [{"bondId": bid, "activate": True} for bid in catalog],
+              "chessSquad": [carrier, {"chessInfo": {"charId": "other", "bondIds": list(catalog)}}]}
+    for reported in (["arcaneShip"], ["kjeragShip"], list(catalog)):
+        carrier["chessInfo"]["bondIds"] = reported
+        actual = {b.label for b in bonds.active_bonds(record, catalog, chars, version)}
+        assert actual == {"谢拉格 Ⅰ · 2人", "奥术 Ⅰ · 2人"}
+
+
+def test_selected_elite_in_history_and_all_match_styles():
+    styles = importlib.import_module(f"{PKG}.match_styles")
+    member = {"mergeLevel": 0, "chessId": "gold", "chessInfo": {"charId": "a", "goldenChessId": "gold"}}
+    record = rec(1, NOW, squad=[member])
+    record.update(mode="规程等级20", versionId="V3_1", gameStartTs=NOW - 91 * 3600)
+    assert analysis.operator_stats([record])[0].elite == 1
+    assert analysis.operator_keys(record) == {"a": 1}
+    with tempfile.TemporaryDirectory() as tmp:
+        card = cards.WeishuCards(Path(tmp), None, {"versionInfo": {"versionId": "V3_1_1"}})
+        assert card.played_label(record) == "V3_1"
+        for cls in styles.STYLES:
+            model = cls(card, {}, record)
+            assert model.members[0]["merge_level"] == 1
+            assert "规程等级 20" in model.mode
+            assert dict(model.stats)["用时"] == "3天19时"
+    member["chessId"] = "normal"
+    assert analysis.operator_stats([record])[0].elite == 0
 
 
 # ---------- 免打扰、日报窗口、排名变化 ----------
@@ -743,14 +849,17 @@ def test_quiet_hours_hold_pushes_then_send_one_digest():
                     service, sent = make_service(store, push_quiet_hours=f"{quiet[0]}-{quiet[1]}")
                     service.client = HistoryClient(games)
                     store.save(binding("u", since=start - 60, season="act3autochess"))
+                    from unittest.mock import patch
+                    with patch.object(store_mod.time, "time", return_value=start - 60):
+                        store.set_push(store_mod.Chat(9, 1, 77), True)
                     await service.poll_once()
-                    assert len(sent) == expected, (quiet, len(sent))
+                    assert len(sent) == expected * 2, (quiet, len(sent))
                     if expected:
                         chat, text, image = sent[0]
                         assert text.startswith("卫戍协议 · 免打扰时段") and "博士u：3 局 2 胜，奖杯" in text, text
                         assert image[:4] == b"\x89PNG"
                         await service.poll_once()
-                        assert len(sent) == 1, "汇总过的局不再单独播报"
+                        assert [row[0].group_id for row in sent] == [None, 77], "各会话只汇总一次"
         finally:
             service_mod.asyncio.sleep = original_sleep
     asyncio.run(run())
@@ -840,8 +949,11 @@ def test_expired_credentials_notify_once_in_the_right_place_after_quiet_hours():
                 for b in (in_group, friend, rebound, blocked):
                     store.save(b)
                 store.set_disabled(9, 88, {"推送"})
+                store.set_push(store_mod.Chat(9, 1, 88), True)
+                store.set_push(store_mod.Chat(9, 2, 77), True)
 
                 await service.poll_once()
+                assert not store.subscriptions()
                 assert calls == [], "免打扰时段内先不提醒"
                 assert all(not store.get(store_mod.Chat(9, u)).push for u in (1, 2, 3, 4)), "失效的人播报都关掉"
                 store.save(store_mod.Binding(**{**rebound.__dict__, "cred": "cred-new", "push": False}))
@@ -1643,6 +1755,167 @@ def test_season_resource_is_kept_on_disk_for_restarts_and_outages():
             store.remove(store_mod.Chat(9, 1))
             assert (await restart()._any_resource(store_mod.Chat(9, 2, 77)))["chars"], "没人绑定了也能用存下的资源"
     tmp, store = make_store()
+    asyncio.run(run())
+
+
+def test_terminal_pages_cover_every_route_and_keep_emote_switch():
+    from unittest.mock import patch
+
+    from PIL import Image
+
+    ui = importlib.import_module(f"{PKG}.terminal_ui")
+    insight = importlib.import_module(f"{PKG}.insight_cards")
+    wiki = importlib.import_module(f"{PKG}.wiki")
+    resource = {
+        "chars": [{"charId": "c", "name": "干员", "shopLevel": 4, "bonds": [{"bondId": "b"}]}],
+        "bonds": [{"bondId": "b", "name": "盟约", "chars": [{"charId": "c"}]}],
+        "strategies": [{"strategyId": "s", "name": "分队"}],
+        "items": [{"itemId": "i", "name": "装备"}],
+    }
+    player = {"uid": "0", "nickname": "测试博士䶮" * 8}
+    record = rec(8, NOW, squad=[{"charId": "c", "equips": ["i"]}] * 11,
+                 bosses=[{"bossId": "future", "isKilled": False}], ms=True)
+    record.update(bandId="s", bondInfo=[{"bondId": "b", "activate": True, "layer": 3}])
+    assert renderer.duration_sec(record) == 1200
+    records = [record, rec(7, NOW - 1300, ok=False)]
+    rows, awards = analysis.weekly([("甲", 1, records), ("乙", 2, [])], NOW - 9000, NOW + 60)
+    entries = [dict(player=player, summary=analysis.summary(records), week=2, value="50%")] * 5
+
+    def check(data):
+        with Image.open(BytesIO(data)) as image:
+            assert image.width == 1200 and image.height > 328 and image.format == "PNG"
+            image.verify()
+            return image.height
+
+    with tempfile.TemporaryDirectory() as tmp:
+        c = insight.GarrisonCards(Path(tmp), None, resource, show_emote=False)
+        with patch.object(ui.emote, "image", side_effect=AssertionError("关闭表情时不应读取表情")):
+            check(c.render_stats_card(player, records))
+            check(c.render_list_card(player, records))
+            check(c.render_operator_card(player, records))
+            check(c.render_help_card(service_mod.HELP_SECTIONS))
+            check(c.render_rank_card(entries, "胜率"))
+            check(c.render_compare_card(player, records, player, []))
+            check(c.render_analysis_card(player, records, "本赛季"))
+            check(c.render_lineup_card(player, analysis.lineups(records, c.core), "本赛季", 2))
+            check(c.render_profile_card(player, records))
+            for title in ("群日报", "群周报", "免打扰汇总"):
+                check(c.render_weekly_card(rows, awards, {1: player}, NOW - 9000, NOW + 60, "本期", title))
+            for entry in wiki.entries(resource):
+                check(c.render_wiki_card(entry, effects=[("普通", ["测试效果" * 50])]))
+            short = check(c.render_multi_match_card([(player, records[1])]))
+            assert check(c.render_multi_match_card([(player, record), (player, records[1])])) > short
+        c.show_emote = True
+        plain = check(c.render_multi_match_card([(player, record)], quip="测试"))
+        assert check(c.render_multi_match_card([(player, record)], quip="很长的点评" * 25)) > plain
+
+
+def test_terminal_wiki_keeps_percentage_sequences_together():
+    from PIL import Image
+
+    insight = importlib.import_module(f"{PKG}.insight_cards")
+    draw = renderer.Draw(Image.new("RGB", (1, 1)))
+    face = renderer.font(25)
+    values = "+20%/30%/40%"
+    text = "攻击力、生命上限分别" + values
+    lines = list(insight.GarrisonCards._paragraph(draw, text, face, 294))
+    assert "".join(lines) == text and values in lines[-1]
+    assert all(renderer.text_w(draw, line, face) <= 294 for line in lines)
+
+
+def test_migrate_only_active_destinations_and_do_not_resurrect_them():
+    import sqlite3
+    from contextlib import closing
+
+    with tempfile.TemporaryDirectory() as root:
+        directory = Path(root)
+        with closing(sqlite3.connect(directory / "bindings.sqlite3")) as old, old:
+            old.execute("""CREATE TABLE bindings (
+                bot_id INTEGER, user_id INTEGER, cred TEXT NOT NULL, uid TEXT NOT NULL,
+                nickname TEXT, channel TEXT, season TEXT, friend INTEGER, push INTEGER,
+                push_group INTEGER, since INTEGER, revision INTEGER, last_push INTEGER,
+                PRIMARY KEY (bot_id, user_id))""")
+            old.executemany("INSERT INTO bindings VALUES (9, ?, 'test', 'u', '博士', '', 's', 0, ?, ?, 10, 22, ?)",
+                            [(1, 1, 77, 31), (2, 1, None, 32), (3, 0, 88, 33)])
+        store = astr_store.AstrStore(directory)
+        store.touch_member(9, 88, 1)
+        assert [(b.user_id, b.push_group, b.since, b.revision, b.last_push) for b in store.subscriptions()] == [
+            (1, 77, 10, 22, 31), (2, None, 10, 22, 32)]
+        assert not store.group_bindings(9, 88)[0].push
+        for target in store.subscriptions():
+            store.set_push(target.destination, False)
+        assert not astr_store.AstrStore(directory).subscriptions()
+
+
+def test_each_push_target_has_its_own_start_revision_and_last_delivery():
+    from unittest.mock import patch
+
+    tmp, store = make_store()
+    with tmp:
+        service, _ = make_service(store)
+        store.save(binding())
+        a, b, private = (store_mod.Chat(9, 1, group) for group in (77, 88, None))
+        with patch.object(store_mod.time, "time", return_value=10):
+            store.set_push(a, True)
+        before = store.get(a)
+        store.set_push(a, True)
+        assert store.get(a) == before
+        with patch.object(store_mod.time, "time", return_value=20):
+            store.set_push(b, True)
+        assert store.stats()["subscriptions"] == 3 and store.stats()["push"] == 1
+        store.record_delivery((9, "group:77", "s", "a"), [before], 25)
+        assert [store.get(t).last_push for t in (a, b, private)] == [25, 0, 0]
+        store.set_push(a, False)
+        assert not service._current(before) and store.get(b).push and store.get(private).push
+        with patch.object(store_mod.time, "time", return_value=30):
+            store.set_push(a, True)
+        assert not service._current(before) and store.get(a).revision != before.revision
+        store.record_delivery((9, "group:77", "s", "old"), [before], 40)
+        assert store.get(a).last_push == 0
+        store.set_season(store.get(store_mod.Chat(9, 1, 99)), "next")
+        assert store.get(a).season == "act3autochess"
+        store.set_season(store.get(b), "next", cutoff=24)
+        assert [(store.get(t).season, store.get(t).since) for t in (a, b, private)] == [
+            ("next", 30), ("next", 24), ("next", 24)]
+        store.save(dataclasses.replace(binding(), bot_id=10))
+        store.save(binding("200", user=2))
+        store.remove(b)
+        assert {t.destination.owner for t in store.subscriptions()} == {(10, 1), (9, 2)}
+
+
+def test_push_block_and_send_failures_are_local_to_one_group():
+    from unittest.mock import patch
+
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            service, _ = make_service(store)
+            store.save(binding())
+            a, b = store_mod.Chat(9, 1, 77), store_mod.Chat(9, 1, 88)
+            store.set_push(a, True)
+            store.set_push(b, True)
+            store.set_disabled(9, 77, {"推送"})
+            calls = []
+
+            async def send(chat, text, image, mention=None):
+                calls.append(chat.group_id)
+                if chat == b and calls.count(88) == 1:
+                    raise RuntimeError("mock")
+
+            async def history(_):
+                return {}, "act3autochess", [rec(1, NOW + 600)]
+
+            service.send = send
+            service._history = history
+            with patch.object(service_mod.asyncio, "sleep"), patch.object(service, "_render", return_value=b"png"):
+                await service.poll_once()
+                assert calls == [None, 88], calls
+                assert store.get(a).last_push == store.get(b).last_push == 0
+                store.set_disabled(9, 77, set())
+                await service.poll_once()
+                assert calls == [None, 88, 88] and store.get(b).last_push > 0, calls
+                await service.poll_once()
+                assert calls == [None, 88, 88], calls
     asyncio.run(run())
 
 

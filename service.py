@@ -9,11 +9,11 @@ import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
 from datetime import datetime
 from difflib import SequenceMatcher
 from io import BytesIO
 from pathlib import Path
+from traceback import walk_tb
 
 import httpx
 import qrcode
@@ -21,7 +21,7 @@ from astrbot.api import logger
 
 from . import analysis, assets, gamedata, timing, wiki
 from .analysis import GAME_TIMEZONE
-from .bonds import core_bonds
+from .bonds import chess_grade, core_bonds
 from .gamedata import GameData
 from .insight_cards import GarrisonCards
 from .renderer import _boss_names, release_fonts
@@ -56,14 +56,14 @@ HELP_SECTIONS = (
         ("/卫戍 禁用 指令、启用 指令", "在本群关掉或打开某个指令（群管理）"),
     )),
     ("播报", (
-        ("/卫戍 推送 开/关", "在当前会话订阅新对局播报，带高光、排名变化和点评"),
+        ("/卫戍 推送 开/关", "只设置当前群或好友私聊，可在多个会话分别开启"),
         ("/卫戍 帮助 文字", "纯文字版帮助"),
     )),
 )
 HELP = HELP_TITLE + "\n" + "\n".join(f"{cmd} · {desc}" for _, rows in HELP_SECTIONS for cmd, desc in rows)
 UNBOUND = "尚未绑定，请发送 /卫戍 绑定。"
 EXPIRED = "森空岛凭证已失效，请先 /卫戍 解绑，再 /卫戍 绑定。"
-EXPIRED_PUSH = "你的森空岛凭证已失效，新对局播报已暂停。请先 /卫戍 解绑，再 /卫戍 绑定，然后发 /卫戍 推送 开 恢复播报。"
+EXPIRED_PUSH = "你的森空岛凭证已失效，所有会话的新对局播报已暂停。请先 /卫戍 解绑，再 /卫戍 绑定，然后在需要的会话分别发送 /卫戍 推送 开。"
 GROUP_ONLY = "这个指令只能在群里用。"
 TIMEOUT = "森空岛响应超时，请稍后再试。"
 OFFLINE = "连不上森空岛，请检查网络或插件设置里的代理后再试。"
@@ -303,7 +303,7 @@ class WeishuService:
     def _where(chat: Chat) -> str:
         return f"群 {chat.group_id}" if chat.group_id is not None else f"私聊 {chat.user_id}"
 
-    def _send_failed(self, key: tuple, chat: Chat, what: str, exc: Exception) -> bool:
+    def _send_failed(self, key: tuple, chat: Chat, what: str, exc: Exception, *, stage: str = "") -> bool:
         """播报、汇总、群报告发不出去（比如机器人被踢出群）时调用：记给 /卫戍 诊断 看；
         同一条连续失败超过 GIVE_UP_SECONDS 就返回 True，调用方把它记为已发，不再每轮重新出图重试。"""
         now = time.time()
@@ -314,8 +314,11 @@ class WeishuService:
         self._send_errors[where] = (int(now), type(exc).__name__, dropped)
         if give_up:
             self._failing.pop(key, None)
+        frames = [f"{Path(f.f_code.co_filename).name}:{line}/{f.f_code.co_name}"
+                  for f, line in walk_tb(exc.__traceback__)]
         logger.warning(
-            "卫戍%s%s (%s)", what, "一直发不出去，已放弃这一条" if give_up else "发送失败", type(exc).__name__
+            "卫戍%s%s (%s) stage=%s at=%s", what, "一直发不出去，已放弃这一条" if give_up else "发送失败",
+            type(exc).__name__, stage or what, " > ".join(frames[-6:]),
         )
         return give_up
 
@@ -467,7 +470,7 @@ class WeishuService:
             return UNBOUND, None
         arg = args[0] if args else ""
         if command == "推送":
-            return self._toggle(chat, binding, arg.lower()), None
+            return self._toggle(chat, arg.lower()), None
         if command == "状态":
             return self._status(chat, binding), None
         if command == "对比":
@@ -495,8 +498,8 @@ class WeishuService:
         quiet = self.settings.quiet_hours
         return (
             f"{binding.nickname}（{binding.channel}） · UID {binding.uid}\n"
-            f"赛季 {binding.season or '暂无'} · 播报{'开启' if binding.push else '关闭'}{groups}\n"
-            f"上次播报 {fmt_time(binding.last_push)} · 轮询间隔 {self.settings.weishu_poll_seconds} 秒"
+            f"赛季 {binding.season or '暂无'} · 当前会话播报{'开启' if binding.push else '关闭'}{groups}\n"
+            f"本会话上次播报 {fmt_time(binding.last_push)} · 轮询间隔 {self.settings.weishu_poll_seconds} 秒"
             + (f" · 免打扰 {quiet[0]}-{quiet[1]} 点" if quiet else "")
             + f"\n隐身{'开启' if self.store.is_hidden(chat.bot_id, chat.user_id) else '关闭'}"
         )
@@ -611,23 +614,13 @@ class WeishuService:
         where = "回到群里发送" if chat.temporary_group is not None else "发送"
         return f"{where} /卫戍 查询 查看赛季统计；发送 /卫戍 推送 开，打完新对局会自动播报到那个会话。"
 
-    def _toggle(self, chat: Chat, binding: Binding, arg: str) -> str:
-        if arg in ON:
-            if not binding.push or binding.push_group != chat.group_id:
-                self.store.save(
-                    replace(
-                        binding,
-                        push=True,
-                        push_group=chat.group_id,
-                        since=int(time.time()),
-                        revision=time.time_ns(),
-                    )
-                )
-            return "已开启，新对局只播报到当前会话。"
-        if arg in OFF:
-            self.store.save(replace(binding, push=False, push_group=None, revision=time.time_ns()))
-            return "已关闭新对局播报。"
-        return "发送 /卫戍 推送 开 或 /卫戍 推送 关。"
+    def _toggle(self, chat: Chat, arg: str) -> str:
+        if arg not in ON and arg not in OFF:
+            return "发送 /卫戍 推送 开 或 /卫戍 推送 关。"
+        enabled = arg in ON
+        self.store.set_push(chat, enabled)
+        where = "本群" if chat.group_id is not None else "本私聊"
+        return f"已{'开启' if enabled else '关闭'}你在{where}的新对局播报，其他会话不受影响。"
 
     async def _admin_query(self, chat: Chat, command: str, args: list[str]):
         users = self.store.list_users(chat.bot_id)
@@ -877,7 +870,7 @@ class WeishuService:
         for member in record.get("chessSquad") or ():
             char_id = (member.get("chessInfo") or {}).get("charId") or member.get("charId")
             name = chars.get(char_id) or char_id
-            squad.append(name + ("（精锐）" if analysis.number(member.get("mergeLevel")) > 0 else ""))
+            squad.append(name + ("（精锐）" if chess_grade(member) > 0 else ""))
         bosses = [
             analysis.boss_name(BOSS_NAMES, b)[0] for b in record.get("acBossInfo") or () if b.get("isKilled")
         ]
@@ -1041,8 +1034,8 @@ class WeishuService:
         current = self.store.get(binding.destination)
         if not current or current.cred != binding.cred:
             return UNBOUND, None
-        if current.season != season and (not current.push or not current.season):
-            self.store.save(replace(current, season=season))
+        if current.season != season:
+            self.store.set_season(current, season)
         if not records:
             return "本赛季还没有卫戍协议战绩。", None
         n = number(arg, 20 if admin else 10, 50 if admin else 20)
@@ -1058,7 +1051,8 @@ class WeishuService:
             umo = self.store.route(chat) if chat and chat.temporary_group is None else None
             chars, items = assets.squad_ids([record])
             urls = assets.card_urls(
-                resource, records=[record], char_ids=chars, item_ids=items, players=[player], bonds=True
+                resource, records=[record], char_ids=chars, item_ids=items, players=[player],
+                bonds=True, portraits=True,
             )
             comment, _ = await asyncio.gather(
                 self._comment(umo, binding.uid, record, resource, season, marks), self._prefetch(urls)
@@ -1348,7 +1342,7 @@ class WeishuService:
         cache_mb = sum(f.stat().st_size for f in files) / 1048576
         lines = [
             f"可露希尔的卫戍终端 {PLUGIN_VERSION} · 诊断（不含任何凭证）",
-            f"绑定 {counts['bindings']} 人 · 开播报 {counts['push']} 人 · 隐身 {counts['hidden']} 人 · "
+            f"绑定 {counts['bindings']} 人 · 开播报 {counts['push']} 人（{counts['subscriptions']} 份订阅） · 隐身 {counts['hidden']} 人 · "
             f"开周报 {counts['weekly']} 个群 · 开日报 {counts['daily']} 个群",
             f"本地存档 {counts['matches']} 局 · 点评 {counts['comments']} 条 · "
             f"数据库 {self.store.path.stat().st_size / 1048576:.1f} MB · 图片缓存 {len(files)} 张 / {cache_mb:.1f} MB",
@@ -1517,6 +1511,7 @@ class WeishuService:
         return bool(
             current
             and current.push
+            and current.cred == b.cred
             and current.revision == b.revision
             and self.allowed(b.destination)
         )
@@ -1531,52 +1526,59 @@ class WeishuService:
         last = self.store.last_fetch(b.uid, season)
         return interval <= base or not last or now - last >= interval - 30
 
+    def _queue_games(self, groups, b: Binding, resource, season: str, records) -> None:
+        dest = f"group:{b.push_group}" if b.push_group else f"private:{b.user_id}"
+        for record in records:
+            if end_time(record) <= b.since:
+                break
+            scene = record.get("sceneId")
+            scene_key = str(scene) if scene else f"record:{b.user_id}:{record.get('id') or end_time(record)}"
+            key = (b.bot_id, dest, season, scene_key)
+            if key not in groups and self.store.delivered(key):
+                continue
+            groups[key].append((b, record, resource, records, season))
+
+    def _expire_push(self, targets: list[Binding]) -> None:
+        """凭证属于账号，所有会话同时停播。一人只提醒一次，优先私聊。"""
+        b = targets[0]
+        current = self.store.get(b.destination)
+        if not current or current.cred != b.cred:
+            return
+        active = [target for target in targets if self._current(target) and not self._push_blocked(target)]
+        self.store.expire_fetch(b.uid)
+        self.store.expire_subscriptions(b)
+        if b.friend:
+            self._notices.append((b, Chat(b.bot_id, b.user_id)))
+        elif active:
+            self._notices.append((active[0], active[0].destination))
+
     async def poll_once(self):
         groups = defaultdict(list)
         now = time.time()
-        for b in self.store.subscriptions():
-            if not self.allowed(b.destination) or not self._poll_due(b, now):
+        owners = defaultdict(list)
+        for target in self.store.subscriptions():
+            if self.allowed(target.destination):
+                owners[target.destination.owner].append(target)
+        for targets in owners.values():
+            # 刚订阅的会话立即进入活跃档，同一个绑定一轮只拉一次。
+            targets = [target for target in targets if self._current(target)]
+            if not targets:
+                continue
+            b = max(targets, key=lambda target: target.since)
+            if not self._poll_due(b, now):
                 continue
             try:
                 resource, season, records = await self._history(b)
-                if not self._current(b):
-                    continue
-                if b.season != season:
-                    # A known season change establishes a fresh baseline. On a first
-                    # subscription the opt-in timestamp already excludes older games.
-                    cutoff = (
-                        max((end_time(r) for r in records), default=b.since)
-                        if b.season
-                        else b.since
-                    )
-                    b = replace(b, season=season, since=max(b.since, cutoff))
-                    self.store.save(b)
-                dest = f"group:{b.push_group}" if b.push_group else f"private:{b.user_id}"
-                for record in records:
-                    if end_time(record) <= b.since:
-                        break
-                    scene = record.get("sceneId")
-                    key = (
-                        b.bot_id,
-                        dest,
-                        season,
-                        str(scene)
-                        if scene
-                        else f"record:{b.user_id}:{record.get('id') or end_time(record)}",
-                    )
-                    if key not in groups and self.store.delivered(key):
-                        continue
-                    groups[key].append((b, record, resource, records, season))
+                active = [target for target in targets if self._current(target)]
+                if active:
+                    if b.season != season:
+                        cutoff = max((end_time(r) for r in records), default=0) if b.season else None
+                        self.store.set_season(b, season, cutoff=cutoff)
+                    if not b.season or b.season == season:
+                        for target in active:
+                            self._queue_games(groups, target, resource, season, records)
             except SklandAuthError:
-                self.store.expire_fetch(b.uid)
-                if self._current(b):
-                    self.store.save(
-                        replace(b, push=False, push_group=None, revision=time.time_ns())
-                    )
-                    if b.friend:
-                        self._notices.append((b, Chat(b.bot_id, b.user_id)))
-                    elif b.push_group and not self._push_blocked(b):
-                        self._notices.append((b, b.destination))  # 群里订阅的在群里 @本人
+                self._expire_push(targets)
             except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
                 logger.warning("卫戍战绩拉取失败 (%s)", type(exc).__name__)
             await asyncio.sleep(1.2)
@@ -1618,7 +1620,9 @@ class WeishuService:
         notices, self._notices = self._notices, []
         for b, chat in notices:
             current = self.store.get(Chat(b.bot_id, b.user_id))
-            if current is None or current.cred != b.cred:
+            if current is None or current.cred != b.cred or not self.allowed(chat):
+                continue
+            if chat.group_id and self._push_blocked(b):
                 continue
             try:
                 await self.send(chat, EXPIRED_PUSH, None, mention=b.user_id if chat.group_id else None)
@@ -1657,8 +1661,8 @@ class WeishuService:
         everyone = [item[0] for _, items in entries for item in items]
         now = int(time.time())
         if self._push_blocked(b):
-            for key, items in entries:
-                self.store.record_delivery(key, [item[0] for item in items], now)
+            for key, _ in entries:
+                self.store.record_delivery(key, [], now)
             return 0
         try:
             per_player: dict[str, list] = {}  # uid -> [绑定, {对局键: 对局}, 存档]
@@ -1696,13 +1700,17 @@ class WeishuService:
                 )
             if not all(self._current(member) for member in everyone):
                 return 0
+            if self._push_blocked(b):
+                for key, _ in entries:
+                    self.store.record_delivery(key, [], now)
+                return 0
             await self.send(b.destination, "\n".join(lines), image)
             for key, items in entries:
                 self.store.record_delivery(key, [item[0] for item in items], now)
         except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
             if self._send_failed(("digest", *entries[0][0][:2]), b.destination, "免打扰汇总", exc):
-                for key, items in entries:
-                    self.store.record_delivery(key, [item[0] for item in items], now)
+                for key, _ in entries:
+                    self.store.record_delivery(key, [], now)
             return 0
         self._send_ok(("digest", *entries[0][0][:2]), b.destination)
         return 1
@@ -1712,11 +1720,13 @@ class WeishuService:
         b, record, resource, _, season = items[0]
         members = [item[0] for item in items]
         if self._push_blocked(b):
-            self.store.record_delivery(key, members, int(time.time()))
+            self.store.record_delivery(key, [], int(time.time()))
             return 0
         try:
+            stage = "player"
             infos = await self._players(members)
             players = [(info, item[1]) for info, item in zip(infos, items, strict=True)]
+            stage = "context"
             contexts = [self._context(rec, history, season) for _, rec, _, history, _ in items]
             marks = [context[0] for context in contexts]
             umo = self.store.route(b.destination)
@@ -1724,11 +1734,13 @@ class WeishuService:
             chars, item_ids = assets.squad_ids(recs)
             urls = assets.card_urls(
                 resource, records=recs, char_ids=chars, item_ids=item_ids,
-                players=[pl for pl, _ in players], bonds=True,
+                players=[pl for pl, _ in players], bonds=True, portraits=len(players) == 1,
             )
+            stage = "comment_assets"
             comment, _ = await asyncio.gather(
                 self._comment(umo, b.uid, record, resource, season, marks[0]), self._prefetch(urls)
             )
+            stage = "render"
             if len(players) == 1:
                 image = await asyncio.to_thread(
                     self._render, "对局", resource, *players[0],
@@ -1746,16 +1758,23 @@ class WeishuService:
                 for member, member_marks in zip(members, marks, strict=True):
                     if member_marks:
                         label += f"\n{short_name(member.nickname)}：{'，'.join(member_marks)}"
+            stage = "ranking"
             ranks = self._rank_lines(b, [(member, rec) for member, rec, *_ in items], season)
             if ranks:
                 label += "\n" + "\n".join(ranks)
+            stage = "binding"
             if not all(self._current(member) for member in members):
                 return 0
+            stage = "send"
+            if self._push_blocked(b):
+                self.store.record_delivery(key, [], int(time.time()))
+                return 0
             await self.send(b.destination, label, image)
+            stage = "record"
             self.store.record_delivery(key, members, int(time.time()))
         except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
-            if self._send_failed(key, b.destination, "播报", exc):
-                self.store.record_delivery(key, members, int(time.time()))
+            if self._send_failed(key, b.destination, "播报", exc, stage=stage):
+                self.store.record_delivery(key, [], int(time.time()))
             return 0
         self._send_ok(key, b.destination)
         return 1

@@ -325,12 +325,12 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     def make_event(text, *, sender, group=False, at=True, temp_group=None, mention=None, role=None):
         message = AstrBotMessage()
         message.type = MessageType.GROUP_MESSAGE if group else MessageType.FRIEND_MESSAGE
-        session = GROUP if group else sender
+        session = group if isinstance(group, str) else GROUP if group else sender
         message.self_id, message.session_id, message.message_id = BOT, session, str(time.time_ns())
         message.sender = MessageMember(user_id=sender, nickname="测试")
         components = [Plain(text)]
         if group:
-            message.group_id = GROUP
+            message.group_id = session
             if at:
                 components = [At(qq=BOT), Plain(" " + text)]
             if mention:
@@ -618,7 +618,13 @@ async def run_smoke(isolation: Path, out: Path) -> None:
 
         # ---- 推送：单人与组队 ----
         _, sent = await run("/卫戍 推送 开")
-        assert texts(sent[0][1]) == "已开启，新对局只播报到当前会话。"
+        assert texts(sent[0][1]) == "已开启你在本群的新对局播报，其他会话不受影响。"
+        other = "700002"
+        _, sent = await run("/卫戍 状态", group=other)
+        assert "当前会话播报关闭" in texts(sent[0][1])
+        await run("/卫戍 推送 开", group=other)
+        _, sent = await run("/卫戍 推送 开", group=False)
+        assert "本私聊" in texts(sent[0][1])
         next_creds.append("cred-bob")
         _, sent = await run("/卫戍 绑定", sender=BOB)
         assert "绑定成功" in texts(sent[-1][1])
@@ -632,9 +638,16 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         bob_rec = copy.deepcopy(shared)
         bob_rec["id"], bob_rec["completeState"], bob_rec["trophyAfter"] = "bob50", False, 1000
         fake.history["100000002"].insert(0, bob_rec)
+        before_fetch = fake.history_calls
         await plugin.service.poll_once()
-        assert len(platform.sent) == 1
-        umo, chain = platform.sent[0]
+        assert fake.history_calls == before_fetch + 2, "两个绑定各拉一次，不能按会话拉"
+        assert len(platform.sent) == 3, [origin for origin, _ in platform.sent]
+        reports = dict(platform.sent)
+        assert set(reports) == {f"qq_smoke:GroupMessage:{GROUP}", f"qq_smoke:GroupMessage:{other}",
+                                f"qq_smoke:FriendMessage:{ALICE}"}, list(reports)
+        for address in (f"qq_smoke:GroupMessage:{other}", f"qq_smoke:FriendMessage:{ALICE}"):
+            assert pngs(reports[address]) and "组队战报" not in texts(reports[address])
+        umo, chain = next((dest, msg) for dest, msg in platform.sent if dest.endswith(":" + GROUP))
         assert umo == f"qq_smoke:GroupMessage:{GROUP}"
         label = texts(chain)
         assert label.startswith("卫戍协议 · 组队战报（2 人同局）"), label
@@ -642,14 +655,21 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         save_png(pngs(chain)[0], "4-team.png")
 
         await plugin.service.poll_once()
-        assert len(platform.sent) == 1, "同一局不应重复播报"
+        assert len(platform.sent) == 3, "同一局在每个会话只能发一次"
+        await run("/卫戍 推送 关", group=other)
+        _, sent = await run("/卫戍 状态", group=False)
+        assert "当前会话播报开启" in texts(sent[0][1])
+        await run("/卫戍 推送 关", group=False)
+        _, sent = await run("/卫戍 状态")
+        assert "当前会话播报开启" in texts(sent[0][1])
+        checks.append("两群一私聊各收一份，组队按会话合并，关闭其他两处后原群继续收报")
 
         fake.history["100000001"].insert(0, record(51, int(time.time()) + 10))
         await plugin.service.poll_once()
-        label = texts(platform.sent[1][1])
-        assert len(platform.sent) == 2 and label.startswith("卫戍协议 · 爱丽丝：三连胜"), label
+        label = texts(platform.sent[3][1])
+        assert len(platform.sent) == 4 and platform.sent[-1][0] == umo and label.startswith("卫戍协议 · 爱丽丝：三连胜"), label
         assert "奖杯新高 1081" in label and label.endswith("！"), label
-        save_png(pngs(platform.sent[1][1])[0], "5-push.png")
+        save_png(pngs(platform.sent[3][1])[0], "5-push.png")
         llm_before = len(llm.calls)
         _, sent = await run("/卫戍 对局 1")
         assert pngs(sent[0][1]) and len(llm.calls) == llm_before, "播报过的局再查看应复用点评"
@@ -661,7 +681,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         fake.history["100000002"].insert(0, bob_up)
         await plugin.service.poll_once()
         label = texts(platform.sent[-1][1])
-        assert len(platform.sent) == 3 and label.endswith("鲍勃 超过 爱丽丝，升到本群奖杯第 1"), label
+        assert len(platform.sent) == 5 and label.endswith("鲍勃 超过 爱丽丝，升到本群奖杯第 1"), label
         checks.append("群播报写出排名变化：「鲍勃 超过 爱丽丝，升到本群奖杯第 1」")
 
         # ---- 群玩法：排行、对比、周报 ----

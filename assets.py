@@ -120,25 +120,26 @@ async def prefetch(
         return sum(await asyncio.gather(*(one(url) for url in todo)))
 
 
-def card_urls(resource: dict, *, records=(), char_ids=(), item_ids=(), players=(), bonds: bool = False) -> set[str]:
+def card_urls(resource: dict, *, records=(), char_ids=(), item_ids=(), players=(),
+              bonds: bool = False, portraits: bool = False) -> set[str]:
     """一张卡要用的素材地址：赛季背景和 Logo、分队图标（来自 records）、盟约图标（bonds=True 时）、
-    指定干员的头像、指定装备的图标、玩家头像。"""
+    单局用半身像，其余卡片用头像。另有指定装备的图标、玩家头像。"""
     chars = {c.get("charId"): c for c in resource.get("chars") or ()}
     items = {i.get("itemId"): i for i in resource.get("items") or ()}
     bond_map = {b.get("bondId"): b for b in resource.get("bonds") or ()}
     bands = {s.get("strategyId"): s for s in resource.get("strategies") or ()}
     image = (resource.get("image") or [{}])[0] or {}
-    urls = {
-        image.get("backgroundPc") or image.get("backgroundMobile"),
-        image.get("logoPc") or image.get("logoMobile"),
-    }
+    urls = {image.get("logoPc") or image.get("logoMobile")}
+    if not portraits:
+        urls.add(image.get("backgroundPc") or image.get("backgroundMobile"))
     for record in records:
         urls.add((bands.get(record.get("bandId")) or {}).get("iconUrl"))
         if bonds:
             for row in record.get("bondInfo") or ():
                 if row.get("activate"):
                     urls.add((bond_map.get(row.get("bondId")) or {}).get("iconUrl"))
-    urls.update((chars.get(c) or {}).get("avatarUrl") for c in char_ids)
+    field = "halfBodyUrl" if portraits else "avatarUrl"
+    urls.update((chars.get(c) or {}).get(field) for c in char_ids)
     urls.update((items.get(i) or {}).get("iconUrl") for i in item_ids)
     urls.update(p.get("avatar_url") for p in players)
     return {u for u in urls if u}
