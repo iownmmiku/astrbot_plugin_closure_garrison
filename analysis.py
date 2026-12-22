@@ -109,6 +109,19 @@ def difficulty_label(record: dict, season_id: str = "") -> str:
     return DIFF_LABELS.get(code, code or "未知")
 
 
+SOLO_LEVEL = re.compile(r"^规程等级\s*(\d{1,2})$")
+
+
+def difficulty_detail(record: dict, season_id: str = "") -> str:
+    """单局上写的难度：单人模拟的记录里有确切等级（mode 字段，如「规程等级20」）就写「规程等级 20」，
+    否则同 difficulty_label。统计分布和「首次通过」高光仍按 difficulty_label 的档位算。"""
+    if record.get("modeType") == "SINGLE":
+        level = SOLO_LEVEL.match(str(record.get("mode") or "").strip())
+        if level:
+            return f"规程等级 {int(level.group(1))}"
+    return difficulty_label(record, season_id)
+
+
 def chinese_count(n: int) -> str:
     if 0 <= n <= 10:
         return NUMERALS[n]

@@ -284,6 +284,10 @@ class WeishuRenderer:
     def diff_label(self, record) -> str:
         return analysis.difficulty_label(record, self.version.get("seasonId") or "")
 
+    def diff_detail(self, record) -> str:
+        """单局上写的难度：单人模拟写确切的规程等级；难度分布这类统计用 diff_label 的档位。"""
+        return analysis.difficulty_detail(record, self.version.get("seasonId") or "")
+
     def band_label(self, band_id) -> str:
         s = self.strategies.get(band_id) or {}
         init = s.get("initiatorName") or band_id or "未知分队"
@@ -727,7 +731,7 @@ class WeishuRenderer:
             vals = [
                 fmt_date(r.get("gameEndTs")),
                 self.mode_label(r),
-                self.diff_label(r),
+                self.diff_detail(r),
                 "成功" if ok else "中断",
                 self.band_label(r.get("bandId")),
                 str(r.get("killCnt") or 0),
@@ -937,7 +941,7 @@ class WeishuRenderer:
         y += 100
 
         info = [
-            ("难度", self.diff_label(record), GOLD_HI),
+            ("难度", self.diff_detail(record), GOLD_HI),
             ("模式", self.mode_label(record), TEXT),
             ("分队", self.band_label(record.get("bandId")), TEXT),
             ("奖杯变化", f"{record.get('trophyBefore')} → {record.get('trophyAfter')}（{'+' if delta >= 0 else ''}{delta}）", GOLD if delta >= 0 else RED),
@@ -1117,7 +1121,7 @@ class WeishuRenderer:
         boss_killed = sum(1 for b in first.get("acBossInfo") or [] if b.get("isKilled"))
         boss_total = len(first.get("acBossInfo") or [])
         meta = [
-            ("难度", self.diff_label(first)),
+            ("难度", self.diff_detail(first)),
             ("模式", self.mode_label(first)),
             ("时长", fmt_dur(duration_sec(first))),
             ("Boss 击杀", f"{boss_killed} / {boss_total}"),
@@ -1271,7 +1275,7 @@ class WeishuRenderer:
             vals = [
                 fmt_date(r.get("gameEndTs")),
                 self.mode_label(r),
-                self.diff_label(r),
+                self.diff_detail(r),
                 "成功" if ok else "中断",
                 self.band_label(r.get("bandId")),
                 str(r.get("killCnt") or 0),

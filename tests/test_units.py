@@ -133,6 +133,30 @@ def test_match_card_header_names_the_version_the_match_was_played_in():
         assert c.played_label({"versionId": "V3_1_1"}) == c.played_label({}) == "序列I · V3_1_1"
 
 
+def test_single_match_shows_the_exact_level_but_stats_keep_the_range():
+    import httpx
+
+    season = "act3autochess"
+    exact = dict(rec(1, NOW, diff="ABYSS"), mode="规程等级20")
+    assert analysis.difficulty_detail(exact, season) == "规程等级 20"
+    assert analysis.difficulty_label(exact, season) == "规程等级 15–20"
+    for other in (rec(1, NOW, diff="ABYSS"), dict(exact, mode=None), dict(exact, mode="规程等级"), dict(exact, mode="极速模拟")):
+        assert analysis.difficulty_detail(other, season) == "规程等级 15–20", other.get("mode")
+    team = dict(rec(1, NOW, diff="ABYSS", mode="MULTI"), mode="终极模拟")
+    assert analysis.difficulty_detail(team, season) == analysis.difficulty_label(team, season)
+    history = [dict(rec(i, NOW - i * 3600, diff="ABYSS"), mode="规程等级19") for i in range(1, 30)]
+    marks = analysis.highlights(dict(rec(50, NOW, diff="ABYSS"), mode="规程等级20"), history, {}, season)
+    assert not any("首次通过" in m for m in marks), "同一档里换等级不算首次通过"
+    resource = {"versionInfo": {"seasonId": season}}
+    with tempfile.TemporaryDirectory() as tmp, httpx.Client() as client:
+        c = cards.WeishuCards(Path(tmp), client, resource)
+        assert (c.diff_detail(exact), c.diff_label(exact)) == ("规程等级 20", "规程等级 15–20")
+    tmp, store = make_store()
+    with tmp:
+        service, _ = make_service(store)
+        assert "难度：规程等级 20\n" in service._describe(exact, {}, season, [])
+
+
 def test_records_without_end_time_are_ignored():
     broken = rec(1, NOW)
     broken["gameEndTs"] = None
@@ -933,6 +957,80 @@ def test_each_command_logs_one_line_without_ids_or_arguments():
     asyncio.run(run())
 
 
+def test_mistyped_commands_get_the_closest_one():
+    suggest = service_mod.suggest
+    assert suggest("战技") == ["战绩"] and suggest("排行版") == ["排行"] and suggest("histroy") == ["战绩"]
+    assert suggest("对象") == ["对局", "对比"], "一样像的都给"
+    assert suggest("今天打得怎么样") == []
+    assert not {"查", "查统计", "用户", "诊断"} & set(service_mod.SUGGESTABLE.values()), "不提示管理员指令"
+
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            service, sent = make_service(store)
+            service._wake_prefix = lambda chat: "+"
+            for text in ("战技", "对象", "今天打得怎么样"):
+                await service.handle(store_mod.Chat(9, 1, 77), text)
+            one, two, none = (text for _, text, _ in sent)
+            assert one == "没有「战技」这个指令，是想用 +卫戍 战绩 吗？发送 +卫戍 帮助 查看全部指令。", one
+            assert "+卫戍 对局 还是 +卫戍 对比 吗" in two, two
+            assert none == service_mod.HELP.replace("/卫戍", "+卫戍"), "猜不到就照旧给文字帮助"
+    asyncio.run(run())
+
+
+def test_bind_result_tells_how_to_turn_on_pushes():
+    hint = service_mod.WeishuService._bound_hint
+    group, friend, temporary = store_mod.Chat(9, 1, 77), store_mod.Chat(9, 1), store_mod.Chat(9, 1, temporary_group=77)
+    assert hint(group, False) == hint(friend, False) and "/卫戍 推送 开" in hint(group, False)
+    assert hint(temporary, False).startswith("回到群里发送"), "临时会话里用不了查询和推送"
+    assert "已开启" in hint(friend, True) and "推送 开" not in hint(friend, True)
+
+
+def test_chat_tool_logs_one_line_and_explains_failures():
+    import httpx
+
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            service, _ = make_service(store)
+            store.save(binding("100", 13579))
+            store.save(binding("200", 24680))
+            store.touch_member(9, 77, 24680)
+            group = store_mod.Chat(9, 13579, 77)
+
+            async def history(cred, uid, season):
+                return [dict(rec(1, NOW - 600, diff="ABYSS"), mode="规程等级20")]
+
+            async def broken(cred, uid, season):
+                raise httpx.ReadTimeout("slow")
+
+            service.client.get_garrison_history = history
+            before = len(STUB_LOGGER.records)
+            mine = await service.tool_summary(group, "")
+            assert "规程等级 20" in mine, mine
+            assert (await service.tool_summary(group, "博士200")).startswith("博士200（官服）")
+            assert "没找到「没这人」" in await service.tool_summary(group, "没这人")
+            assert "还没绑定" in await service.tool_summary(store_mod.Chat(9, 5, 77), "我")
+            service.client.get_garrison_history = broken
+            store.archive("100", "act3autochess", [], 1000)  # 上次拉取是很久以前
+            stale = await service.tool_summary(group, "")
+            assert "规程等级 20" in stale and "森空岛响应超时，先用" in stale, stale
+            store.forget_uid("100")
+            store.remove(store_mod.Chat(9, 13579))
+            store.forget_uid("100")
+            store.save(binding("100", 13579))
+            assert await service.tool_summary(group, "") == service_mod.TIMEOUT, "没有存档就回一句说明，不抛给 AstrBot"
+            lines = [m for level, m, _ in STUB_LOGGER.records[before:] if level == "info" and m.startswith("卫戍工具")]
+            heads = [line.rsplit(" · ", 1)[0] if "（存档" not in line else line.split("（存档")[0].rsplit(" · ", 1)[0] for line in lines]
+            assert heads == [
+                "卫戍工具 战绩（自己） · 群聊 · 已回答", "卫戍工具 战绩（群友） · 群聊 · 已回答",
+                "卫戍工具 战绩（群友） · 群聊 · 没找到", "卫戍工具 战绩（自己） · 群聊 · 未绑定",
+                "卫戍工具 战绩（自己） · 群聊 · 用存档回答", "卫戍工具 战绩（自己） · 群聊 · 出错（ReadTimeout）",
+            ], lines
+            assert not any(word in line for line in lines for word in ("13579", "24680", "博士200", "没这人")), lines
+    asyncio.run(run())
+
+
 timing = importlib.import_module(f"{PKG}.timing")
 
 
@@ -956,6 +1054,248 @@ def test_phase_timings_merge_overlaps_and_follow_threads():
         summary = phases.summary()
         assert summary.startswith("森空岛 ") and " · 出图 " in summary and summary.endswith(" ms"), summary
         assert timing._current.get() is None
+    asyncio.run(run())
+
+
+def test_skland_reuses_connections_and_resends_once_when_a_reused_one_was_closed():
+    import httpx
+
+    assert "Connection" not in skland.build_sign("t", "/p", "", "cred"), "带 Connection: close 就没法复用"
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path == "/api/v1/auth/refresh":
+            return httpx.Response(200, json={"code": 0, "data": {"token": "t"}})
+        if broken and len(calls) <= broken[0]:
+            raise broken[1]("closed", request=request)
+        return httpx.Response(200, json={"code": 0, "data": {"records": [{"id": 1}]}})
+
+    async def run():
+        client = skland.SklandClient()
+        real = await client._get_client()
+        assert (real.timeout.read, real.timeout.connect) == (15.0, 8.0)
+        await real.aclose()
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            assert await client.get_garrison_history("cred", "uid", "s") == [{"id": 1}]
+            assert len(calls) == 3, calls
+            calls.clear()
+            broken[:] = [9, httpx.RemoteProtocolError]
+            try:
+                await client.get_garrison_history("cred", "uid", "s")
+            except httpx.RemoteProtocolError:
+                pass
+            else:
+                raise AssertionError("一直断开就该报错")
+            assert len(calls) == 2, "只重发一次"
+            calls.clear()
+            broken[:] = [9, httpx.ReadTimeout]
+            try:
+                await client.get_garrison_history("cred", "uid", "s")
+            except httpx.ReadTimeout:
+                pass
+            assert len(calls) == 1, "超时不重发，免得等两遍"
+        finally:
+            await client.close()
+    broken = [2, httpx.RemoteProtocolError]
+    asyncio.run(run())
+
+
+def _group_service(store, failing, exc, avatars=None):
+    """三个人都有存档的群；failing 里的人拉战绩时抛 exc。返回 (service, 出图记录, 请求记录)。"""
+    import httpx
+
+    season = "act3autochess"
+    for user in (1, 2, 3):
+        store.save(binding(f"u{user}", user))
+        store.touch_member(9, 77, user)
+        store.archive(f"u{user}", season, [rec(user, NOW - 5000, trophy=1000 * user)], NOW - 90000)
+    service, sent = make_service(store)
+    calls, drawn = [], []
+
+    class Client(FakeClient):
+        async def get_garrison_resource(self, cred, uid, season_id="", version_id=""):
+            calls.append(("resource", uid))
+            await asyncio.sleep(0.01)  # 真实请求总要等一会儿，别人这时在排队
+            if uid in failing:
+                raise exc
+            return {"versionInfo": {"seasonId": season}}
+
+        async def get_garrison_history(self, cred, uid, season_id):
+            calls.append(("history", uid))
+            if uid in failing:
+                raise exc
+            return [rec(int(uid[1:]), NOW - 5000, trophy=1000 * int(uid[1:]))]
+
+        async def get_player_info(self, cred, uid):
+            calls.append(("avatar", uid))
+            if avatars is None:
+                raise httpx.ConnectError("down")
+            return {"status": {"avatar": {"url": avatars}}}
+
+    service.client = Client()
+
+    def render(kind, resource, *args, **kwargs):
+        drawn.append((kind, args, kwargs))
+        return b"png"
+
+    service._render = render
+    return service, drawn, calls
+
+
+def test_one_failing_member_does_not_spoil_group_cards():
+    import httpx
+
+    expired, slow = service_mod.SklandAuthError("x"), httpx.ReadTimeout("slow")
+    everyone = {"博士u3": "3000", "博士u2": "2000", "博士u1": "1000"}
+    group = store_mod.Chat(9, 2, 77)
+
+    async def rank(failing, exc, cached=False):
+        tmp, store = make_store()
+        with tmp:
+            service, drawn, calls = _group_service(store, failing, exc)
+            if cached:
+                service._resource_cache = (time.monotonic() - 10**6, {"versionInfo": {"seasonId": "act3autochess"}})
+            text, image = await service._rank(group, "")
+            values = {e["player"]["nickname"]: e["value"] for e in drawn[0][1][0]}
+            assert image and values == everyone, (failing, exc, values)
+            return text, calls
+
+    async def run():
+        assert (await rank((), None))[0] == ""
+        for failing in (("u1",), ("u3",), ("u1", "u2")):
+            text, calls = await rank(failing, expired)
+            assert all(f"博士{uid}" in text for uid in failing) and "之前存下的" in text, text
+            assert not {("avatar", uid) for uid in failing} & set(calls), "刚失败过的人不再为头像等一次"
+        text, _ = await rank(("u3",), slow)
+        assert text.startswith("博士u3 的战绩") and "博士u1" not in text, text
+        text, calls = await rank(("u1", "u2", "u3"), slow, cached=True)
+        assert calls == [("resource", "u1")], ("一个人超时后，别人不再接着各等一遍", calls)
+        text, _ = await rank(("u1", "u2", "u3"), expired, cached=True)
+        assert "没有绑定" not in text, text
+
+        tmp, store = make_store()
+        with tmp:
+            service, _, _ = _group_service(store, ("u1", "u2", "u3"), slow)
+            try:
+                await service._rank(group, "")
+            except httpx.ReadTimeout:
+                pass
+            else:
+                raise AssertionError("赛季都不知道时照实报错")
+            assert (await service._rank(store_mod.Chat(9, 2, 78), ""))[0] == service_mod.NO_MEMBERS
+
+            bug, _, _ = _group_service(store, ("u1",), KeyError("bug"))
+            try:
+                await bug._rank(group, "")
+            except KeyError:
+                pass
+            else:
+                raise AssertionError("插件自己的错误不能当成森空岛的问题盖过去")
+            others = asyncio.all_tasks() - {asyncio.current_task()}
+            await asyncio.gather(*others, return_exceptions=True)  # 等别人那几份写完再删临时目录
+    asyncio.run(run())
+
+
+def test_scheduled_reports_wait_for_skland_before_using_stored_matches():
+    import httpx
+
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            service, drawn, _ = _group_service(store, ("u3",), httpx.ConnectError("down"))
+            sent = []
+
+            async def send(chat, text, image, mention=None):
+                sent.append(text)
+
+            service._send_raw = send
+            store.set_report(9, 77, "daily", True)
+            at = datetime.now(TZ).replace(hour=23, minute=5).timestamp()
+            await service.daily_once(at)
+            assert not sent and store.report_groups("daily")[0][2] == "", "先不发，也不记为已发"
+            key = next(iter(service._failing))
+            service._failing[key] = time.time() - service_mod.REPORT_PATIENCE - 1
+            await service.daily_once(at)
+            assert len(sent) == 1 and "博士u3 的战绩" in sent[0], sent
+            assert not service._failing and store.report_groups("daily")[0][2], "发出去了就记下"
+
+            made = await service._report_image(store_mod.Chat(9, 1, 77), 0, NOW, "今日", "群日报")
+            assert made[0].startswith("博士u3") and made[1], "有人主动要时直接用存档"
+    asyncio.run(run())
+
+
+def test_personal_cards_use_stored_matches_when_skland_is_down():
+    import httpx
+
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            slow = httpx.ReadTimeout("slow")
+            service, drawn, calls = _group_service(store, ("u1",), slow)
+            service._resource_cache = (time.monotonic() - 10**6, {"versionInfo": {"seasonId": "act3autochess"}})
+            me = store.get(store_mod.Chat(9, 1))
+            saved = service_mod.fmt_time(NOW - 90000)
+            text, image = await service._query(me, "战绩", "")
+            assert image and text.startswith(f"森空岛响应超时，先用 {saved} 存下的战绩。\n查看单局详情"), text
+            assert ("avatar", "u1") not in calls, "森空岛都超时了，不再为头像等"
+            text, _ = await service._query(me, "查询", "")
+            assert text == f"森空岛响应超时，先用 {saved} 存下的战绩。", text
+            store.expire_fetch("u1")
+            assert "先用之前存下的战绩" in (await service._query(me, "查询", ""))[0]
+            calls.clear()
+            text, _ = await service._compare(store_mod.Chat(9, 1, 77), me, ["博士u2"], ())
+            assert text.startswith("博士u1、博士u2 的战绩") and calls == [("resource", "u1")], (text, calls)
+            service._resource_cache = (time.monotonic(), service._resource_cache[1])
+            text, _ = await service._compare(store_mod.Chat(9, 1, 77), me, ["博士u2"], ())
+            assert text.startswith("博士u1 的战绩"), "只有一个人拉不到时，另一个人照常更新"
+            service._resource_cache = (time.monotonic() - 10**6, service._resource_cache[1])
+
+            other = _group_service(store, ("u1",), service_mod.SklandError("维护中，请等待。(code=1)"))[0]
+            other._resource_cache = service._resource_cache
+            assert (await other._query(me, "查询", ""))[0].startswith("森空岛返回错误：维护中，先用")
+            for exc in (service_mod.SklandAuthError("x"), KeyError("bug")):
+                other = _group_service(store, ("u1",), exc)[0]
+                other._resource_cache = service._resource_cache
+                try:
+                    await other._query(me, "查询", "")
+                except type(exc):
+                    pass
+                else:
+                    raise AssertionError("凭证失效要提示重新绑定，插件自己的错误要照实报")
+    asyncio.run(run())
+
+
+def test_avatar_never_holds_a_card_for_long():
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            service, _, calls = _group_service(store, (), None, avatars="https://a/new.png")
+            b = store.get(store_mod.Chat(9, 1))
+            assert (await service._player(b, ask=False))["avatar_url"] is None and not calls
+            assert (await service._player(b))["avatar_url"] == "https://a/new.png"
+            assert (await service._player(b))["avatar_url"] == "https://a/new.png" and len(calls) == 1, "一天内不再问"
+
+            with store.connect() as conn:
+                conn.execute("UPDATE profiles SET avatar_url='https://a/old.png', updated=0")
+
+            async def hang(cred, uid):
+                calls.append(("hang", uid))
+                await asyncio.sleep(30)
+
+            service.client.get_player_info = hang
+            wait, service_mod.AVATAR_WAIT = service_mod.AVATAR_WAIT, 0.05
+            try:
+                started = time.perf_counter()
+                assert (await service._player(b))["avatar_url"] == "https://a/old.png", "问不到就用上次的"
+                assert time.perf_counter() - started < 1
+                await service._player(b)
+                assert calls.count(("hang", "u1")) == 1, "刚失败过，先不再问"
+            finally:
+                service_mod.AVATAR_WAIT = wait
+            infos = await service._players([store.get(store_mod.Chat(9, u)) for u in (3, 1)], skip={"u3"})
+            assert [p["uid"] for p in infos] == ["u3", "u1"]
     asyncio.run(run())
 
 
@@ -996,6 +1336,13 @@ def test_command_log_says_where_the_time_went_and_bind_results_get_their_own_lin
         with tmp:
             service, sent = make_service(store)
             service.client = SlowClient()
+            quick = service._send_raw
+
+            async def slow_send(chat, text, image, mention=None):
+                await asyncio.sleep(0.02)
+                await quick(chat, text, image, mention)
+
+            service._send_raw = slow_send
             store.save(binding("100", 1))
             before = len(STUB_LOGGER.records)
             await service.handle(store_mod.Chat(9, 1, 77), "战绩")
@@ -1005,6 +1352,8 @@ def test_command_log_says_where_the_time_went_and_bind_results_get_their_own_lin
             assert detail.startswith("森空岛 ") and "出图 " in detail and detail.endswith(" ms）"), line
             skland_ms = int(detail.split(" ")[1])
             assert 25 <= skland_ms < 1000, line
+            names = [part.split(" ")[0] for part in detail.rstrip("）").split(" · ")]
+            assert names == [n for n in timing.ORDER if n in names] and {"存档", "发送"} <= set(names), line
 
             originals = service_mod.qr_start, service_mod.qr_poll, service_mod.qr_finish
 
