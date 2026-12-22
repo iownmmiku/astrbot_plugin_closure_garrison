@@ -13,7 +13,7 @@ import httpx
 from PIL import Image, ImageDraw, ImageFont
 
 from . import analysis, assets, emote
-from .bonds import active_bonds, equipment_ids
+from .bonds import active_bonds, chess_grade, equipment_ids
 from .render_support import validate_dimensions
 
 # Keep the Chinese glyphs available in headless Linux containers as well as Windows.
@@ -153,7 +153,9 @@ def fmt_dur(sec):
     m, s = divmod(max(0, int(sec)), 60)
     if m < 60:
         return f"{m}分{s:02d}秒"
-    return f"{m // 60}时{m % 60}分"
+    if m < 24 * 60:
+        return f"{m // 60}时{m % 60}分"
+    return f"{m // 1440}天{m % 1440 // 60}时"  # 中途离开、隔天才结算的局
 
 
 def _circle(img, size):
@@ -254,11 +256,22 @@ class WeishuRenderer:
         v = self.version
         return f"{v.get('phaseName') or '序列'} · {v.get('versionId') or ''}".strip(" ·")
 
+    def played_label(self, record) -> str:
+        """单局卡上的版本：不是当前版本打的局写它自己的版本号（森空岛只给当前版本的阶段名）。"""
+        played = str(record.get("versionId") or "")
+        if played and played != self.version.get("versionId"):
+            return played
+        return self.season_label()
+
     def mode_label(self, record) -> str:
         return analysis.mode_label(record)
 
     def diff_label(self, record) -> str:
         return analysis.difficulty_label(record, self.version.get("seasonId") or "")
+
+    def diff_detail(self, record) -> str:
+        """单局上写的难度：单人模拟写确切的规程等级；难度分布这类统计用 diff_label 的档位。"""
+        return analysis.difficulty_detail(record, self.version.get("seasonId") or "")
 
     def band_label(self, band_id) -> str:
         s = self.strategies.get(band_id) or {}
@@ -291,11 +304,7 @@ class WeishuRenderer:
             for item_id in equipment_ids(q):
                 item = self.items.get(item_id) or {}
                 equips.append((item.get("name") or item_id, item.get("iconUrl")))
-            # 卫戍的干员等级/精英化以「合成等级(mergeLevel)」对应的 traits 为准（官方卡片逻辑）
-            try:
-                merge_level = int(q.get("mergeLevel") or 0)
-            except (TypeError, ValueError):
-                merge_level = 0
+            merge_level = chess_grade(q)
             traits = char.get("traits") or []
             trait = None
             for tr in traits:
@@ -305,8 +314,6 @@ class WeishuRenderer:
                         break
                 except (TypeError, ValueError):
                     continue
-            if trait is None and char.get("isDiyChar") and not traits and merge_level in (0, 1):
-                trait = {"evolvePhase": 2, "level": 1 if merge_level == 0 else 60}
             level = trait.get("level") if trait else info.get("charLevel")
             evolve = trait.get("evolvePhase") if trait else info.get("evolvePhase")
             try:
@@ -400,7 +407,7 @@ class WeishuRenderer:
                 22,
                 w=990,
             )
-        longest = max(map(duration_sec, records), default=0)
+        longest = info["max_duration"]
         p.section("奖杯走势", f"{info['lowest_trophy']} — {info['best_trophy']}     {streak}")
         self._trend(p, analysis.trophy_series(records))
         weeks = analysis.calendar(records, datetime.now(GAME_TIMEZONE).date(), weeks=20)
@@ -551,7 +558,7 @@ class WeishuRenderer:
             p.t(145, 27, fmt_date(r.get("gameEndTs"), "%m-%d"), 24, w=129)
             p.t(145, 59, fmt_date(r.get("gameEndTs"), "%H:%M"), 20, p.dim)
             p.t(310, 27, self.mode_label(r), 22, w=206)
-            p.t(310, 59, self.diff_label(r), 19, p.dim, 206)
+            p.t(310, 59, self.diff_detail(r), 19, p.dim, 206)
             p.rect(525, 21, 83, 43, color)
             p.t(567, 42, "成功" if ok else "中断", 22, ui.NIGHT, a="m", bold=900)
             name = self.band_label(r.get("bandId")).split(" · ", 1)
@@ -567,7 +574,8 @@ class WeishuRenderer:
             p.t(945, 42, r.get("killCnt") or 0, 23, w=78, a="m")
             p.t(1029, 42, f"{delta:+}", 24, ui.MINT if delta >= 0 else ui.ROSE, 82, "m", 900)
             sec = max(0, duration_sec(r))
-            p.t(1121, 42, f"{sec // 60:02}:{sec % 60:02}", 19, p.text, 72, "m")
+            elapsed = fmt_dur(sec) if sec >= 86400 else f"{sec // 60:02}:{sec % 60:02}"
+            p.t(1121, 42, elapsed, 19, p.text, 78, "m")
         if not rows:
             p.note("还没有对局记录")
 
@@ -613,9 +621,10 @@ class WeishuRenderer:
         p = ui.Sheet(self, f"{size} 人同局   /   CO-OP", style="air")
         p.header(
             title,
-            f"{self.diff_label(first)}     /     {self.mode_label(first)}     /     {fmt_date(first.get('gameEndTs'))}",
+            f"{self.diff_detail(first)}     /     {self.mode_label(first)}     /     {fmt_date(first.get('gameEndTs'))}",
             mood,
             quip or emote.line(mood, first.get("sceneId") or first.get("gameEndTs")),
+            played=first,
         )
         bosses = first.get("acBossInfo") or []
         p.facts(
@@ -688,7 +697,7 @@ class WeishuRenderer:
                         133,
                         m["char_id"],
                         m["name"],
-                        lv + ("  合体" if merged else ""),
+                        lv + ("  精锐" if merged else ""),
                         color=ui.GOLD if merged else color,
                         h=105,
                     )

@@ -72,7 +72,7 @@ class Receipt(Terminal):
             glint(d, 1136, 206, 18, CYAN)
         if self.streak:
             self.stamp(563, 245 if self.source.show_emote else 171, self.streak)
-        self.t(52, 349, self.source.season_label(), 23, self.secondary, 486)
+        self.t(52, 349, self.source.played_label(self.record), 23, self.secondary, 486)
         self.tear(389)
         self.blit(self.cached(self.player.get("avatar_url")), 50, 410, 72, 72)
         self.t(140, 427, self.nick, 31, self.ink, 504)
@@ -194,7 +194,7 @@ class Spotlight(Terminal):
             shade.transpose(Image.Transpose.FLIP_TOP_BOTTOM).resize((1200, 82)),
         )
         self.blit(self.cached(self.source.season_logo_url), 22, 27, 325, 61, WHITE)
-        self.t(50, 127, self.source.season_label(), 23, self.secondary)
+        self.t(50, 127, self.source.played_label(self.record), 23, self.secondary)
         d.rectangle((46, 176, 240, 225), "#c62929")
         self.t(143, 201, self.outcome if self.streak else "卫戍协议", 31, WHITE, 182, "m", 900)
         self.t(264, 201, self.mode, 24, self.ink, 363)
@@ -361,7 +361,7 @@ class Broadcast(Terminal):
         self.t(119, 461, self.uid, 18, "#dae2ff", 382)
         self.t(507, 443, self.band, 23, WHITE, 324)
         self.t(1159, 428, self.date, 22, WHITE, 297, "r")
-        self.t(1159, 461, self.source.season_label(), 18, "#dae2ff", 297, "r")
+        self.t(1159, 461, self.source.played_label(self.record), 18, "#dae2ff", 297, "r")
         return 484
 
     def strip(self, y):

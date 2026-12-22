@@ -22,6 +22,12 @@ WEB_UA = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 AUTH_CODES = {10002, 10003, 10004, 10005}
+# 一条指令要连着请求 2–4 次，复用连接能省掉每次 TCP + TLS 握手（境外服务器上一次要 0.2–1 秒）。
+# 森空岛那边空闲十几秒就会断开，这里留得短一点，免得拿到正要断的连接
+KEEPALIVE_SECONDS = 10
+DATA_TIMEOUT = httpx.Timeout(15.0, connect=8.0)  # 查数据时等多久；超时了还有本地存档可以用，不用等太久
+# 复用的连接刚好被对方断开时的错误；请求都是只读的 GET，换条连接再发一次没有副作用
+_STALE_CONNECTION = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
 
 
 class SklandError(Exception):
@@ -32,9 +38,13 @@ class SklandAuthError(SklandError):
     """cred 失效需要重新绑定。"""
 
 
-def _make_client(proxy: str) -> httpx.AsyncClient:
+def _make_client(proxy: str, timeout: httpx.Timeout | float = 30.0) -> httpx.AsyncClient:
     return httpx.AsyncClient(
-        timeout=30.0, headers={"User-Agent": SKLAND_UA}, proxy=proxy or None, trust_env=False
+        timeout=timeout,
+        headers={"User-Agent": SKLAND_UA},
+        proxy=proxy or None,
+        trust_env=False,
+        limits=httpx.Limits(keepalive_expiry=KEEPALIVE_SECONDS),
     )
 
 
@@ -51,7 +61,6 @@ def build_sign(token: str, path: str, query: str, cred: str, uid: str = "") -> d
         "language": "zh-hans-CN",
         "cred": cred,
         "Accept-Encoding": "gzip",
-        "Connection": "close",
     }
     if token:
         headers["token"] = token
@@ -75,8 +84,16 @@ class SklandClient:
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = _make_client(self.proxy)
+            self._client = _make_client(self.proxy, DATA_TIMEOUT)
         return self._client
+
+    async def _get(self, url: str, sign) -> httpx.Response:
+        """发一次 GET；复用的连接刚好断了就换一条重发一次。sign() 每次重新算带时间戳的签名头。"""
+        client = await self._get_client()
+        try:
+            return await client.get(url, headers=sign())
+        except _STALE_CONNECTION:
+            return await client.get(url, headers=sign())
 
     @staticmethod
     def _raise(payload: dict, prefix: str):
@@ -91,9 +108,8 @@ class SklandClient:
         cached = self._tokens.get(cred)
         if cached and cached[1] > now and not force:
             return cached[0]
-        client = await self._get_client()
-        headers = build_sign("", "/api/v1/auth/refresh", "", cred)
-        resp = await client.get(ZONAI + "/api/v1/auth/refresh", headers=headers)
+        path = "/api/v1/auth/refresh"
+        resp = await self._get(ZONAI + path, lambda: build_sign("", path, "", cred))
         if resp.status_code == 401:
             raise SklandAuthError("森空岛凭证已过期")
         resp.raise_for_status()
@@ -129,12 +145,10 @@ class SklandClient:
             return await self._api_get(path, cred, params, uid, retry)
 
     async def _api_get(self, path: str, cred: str, params: dict | None, uid: str, retry: bool) -> dict:
-        client = await self._get_client()
         token = await self.refresh_token(cred)
         query = str(httpx.QueryParams(params or {}))
-        headers = build_sign(token, path, query, cred, uid)
         url = ZONAI + path + (("?" + query) if query else "")
-        resp = await client.get(url, headers=headers)
+        resp = await self._get(url, lambda: build_sign(token, path, query, cred, uid))
         try:
             payload = resp.json()
         except ValueError as exc:

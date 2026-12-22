@@ -100,6 +100,8 @@ class GarrisonCards(WeishuCards):
                 ("平均时长", f"{info['avg_duration'] / 60:.1f} 分"),
             ]
         )
+        if info["long_games"]:
+            p.note(f"平均时长不含中途离开的 {info['long_games']} 局")
         p.row(91, PANEL)
         p.t(46, 30, f"成功  {info['wins']} 局", 23, MINT)
         p.t(

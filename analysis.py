@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
-from .bonds import equipment_ids
+from .bonds import chess_grade, equipment_ids
 from .store import end_time
 
 GAME_TIMEZONE = timezone(timedelta(hours=8))
@@ -43,6 +43,7 @@ ACH_BONDS = 5  # 盟约大师：单局激活盟约数
 ACH_TEAM = 10  # 并肩作战：协同模拟局数
 ACH_NIGHT = (2, 5)  # 夜猫子：几点到几点（北京时间）
 ACH_DAILY_CLIMB = 200  # 一日千里：单日奖杯净涨
+LONGEST_PLAY = 3 * 3600  # 开局到结算超过这么久的局（中途离开、过几天才结算）不算进平均 / 最长时长
 
 # ---- 轮询分档：越久没打，越少去拉 ----
 ACTIVE_WINDOW = 2 * 3600  # 最近一局（或开启推送）在 2 小时内：按基础间隔
@@ -79,6 +80,12 @@ def duration(record: dict) -> int:
     return max(0, end - start)
 
 
+def play_time(record: dict) -> int | None:
+    """这局打了多久；开局到结算隔了 LONGEST_PLAY 以上的（中途离开过）返回 None，不参与平均和最长。"""
+    seconds = duration(record)
+    return seconds if seconds <= LONGEST_PLAY else None
+
+
 def newest_first(records) -> list[dict]:
     return sorted((r for r in records if end_time(r)), key=end_time, reverse=True)
 
@@ -100,6 +107,19 @@ def difficulty_label(record: dict, season_id: str = "") -> str:
     if record.get("modeType") == "SINGLE" and season_id == "act3autochess" and code in SOLO_RANGE:
         return f"规程等级 {SOLO_RANGE[code]}"
     return DIFF_LABELS.get(code, code or "未知")
+
+
+SOLO_LEVEL = re.compile(r"^规程等级\s*(\d{1,2})$")
+
+
+def difficulty_detail(record: dict, season_id: str = "") -> str:
+    """单局上写的难度：单人模拟的记录里有确切等级（mode 字段，如「规程等级20」）就写「规程等级 20」，
+    否则同 difficulty_label。统计分布和「首次通过」高光仍按 difficulty_label 的档位算。"""
+    if record.get("modeType") == "SINGLE":
+        level = SOLO_LEVEL.match(str(record.get("mode") or "").strip())
+        if level:
+            return f"规程等级 {int(level.group(1))}"
+    return difficulty_label(record, season_id)
 
 
 def chinese_count(n: int) -> str:
@@ -157,7 +177,7 @@ def summary(records) -> dict:
     total = len(ordered)
     wins = sum(map(is_win, ordered))
     kills = [number(r.get("killCnt")) for r in ordered]
-    durations = [duration(r) for r in ordered]
+    durations = [t for r in ordered if (t := play_time(r)) is not None]
     trophies = [t for r in ordered if (t := trophy_after(r)) is not None]
     bosses = [b for r in ordered for b in r.get("acBossInfo") or ()]
     win_streak, streak_len = streak(ordered)
@@ -172,7 +192,9 @@ def summary(records) -> dict:
         "avg_kills": sum(kills) / total if total else 0.0,
         "max_kills": max(kills, default=0),
         "total_kills": sum(kills),
-        "avg_duration": sum(durations) / total if total else 0.0,
+        "avg_duration": sum(durations) / len(durations) if durations else 0.0,
+        "max_duration": max(durations, default=0),
+        "long_games": total - len(durations),  # 中途离开、隔很久才结算的局数
         "boss_kills": sum(1 for b in bosses if b.get("isKilled")),
         "boss_total": len(bosses),
         "streak_win": win_streak,
@@ -273,7 +295,7 @@ def achievements(records, boss_names: dict) -> list[Achievement]:
     all_elite = any(
         is_win(r)
         and len(r.get("chessSquad") or ()) >= ACH_ELITE_SQUAD
-        and all(number(m.get("mergeLevel")) > 0 for m in r.get("chessSquad") or ())
+        and all(chess_grade(m) > 0 for m in r.get("chessSquad") or ())
         for r in ordered
     )
     most_bonds = max(
@@ -362,7 +384,7 @@ def operator_stats(records) -> list[OperatorStat]:
             stat = stats.setdefault(char_id, OperatorStat(char_id, items=Counter()))
             stat.games += 1
             stat.wins += win
-            stat.elite += number(member.get("mergeLevel")) > 0
+            stat.elite += chess_grade(member) > 0
             stat.items.update(equipment_ids(member))
     return sorted(stats.values(), key=lambda s: (-s.games, -s.wins, s.char_id))
 
@@ -581,7 +603,7 @@ def operator_keys(record: dict) -> dict:
     for member in record.get("chessSquad") or ():
         char_id = (member.get("chessInfo") or {}).get("charId") or member.get("charId")
         if char_id:
-            found[char_id] = max(found.get(char_id, 0), int(number(member.get("mergeLevel")) > 0))
+            found[char_id] = max(found.get(char_id, 0), int(chess_grade(member) > 0))
     return found
 
 

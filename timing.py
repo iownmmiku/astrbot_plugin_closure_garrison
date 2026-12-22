@@ -1,4 +1,4 @@
-"""每条指令的分段耗时：森空岛、素材、点评、出图各占了多少时间，写进指令日志那一行。
+"""每条指令的分段耗时：森空岛、存档、素材、点评、出图、发送各占了多少时间，写进指令日志那一行。
 
 同一段里同时进行的几件事（比如群排行同时拉三个人的战绩）按重叠后的实际时长算，不重复累加；
 不同段之间可能重叠（点评和素材下载同时进行），所以各段加起来不一定等于总耗时。
@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-ORDER = ("森空岛", "素材", "点评", "出图")
+ORDER = ("森空岛", "存档", "素材", "点评", "出图", "发送")
 
 
 class Phases:

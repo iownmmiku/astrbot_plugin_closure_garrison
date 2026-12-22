@@ -10,8 +10,10 @@ import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import datetime
+from difflib import SequenceMatcher
 from io import BytesIO
 from pathlib import Path
+from traceback import walk_tb
 
 import httpx
 import qrcode
@@ -19,7 +21,7 @@ from astrbot.api import logger
 
 from . import analysis, assets, gamedata, timing, wiki
 from .analysis import GAME_TIMEZONE
-from .bonds import core_bonds
+from .bonds import chess_grade, core_bonds
 from .gamedata import GameData
 from .insight_cards import GarrisonCards
 from .renderer import _boss_names, release_fonts
@@ -111,11 +113,45 @@ NO_MEMBERS = "本群还没有绑定后用过 /卫戍 指令的博士。"
 # 群管理可以在本群关掉的指令（帮助、绑定、解绑、状态、隐身、禁用 / 启用 不能关）
 DISABLEABLE = ("查询", "战绩", "对局", "分析", "阵容", "干员", "名片", "百科", "排行", "对比", "周报", "日报", "推送", "校准")
 PERSONAL = {"查询", "战绩", "对局", "状态", "推送", "干员", "对比", "校准", "分析", "阵容", "名片"}
+# 只在好友私聊里给插件管理员用的指令
+ADMIN_COMMANDS = {"查", "查统计", "用户", "诊断"}
 # 日志里只写认得的指令名，别的一律记「其他」（不把用户随手打的字写进日志）
 KNOWN_COMMANDS = (
     set(DISABLEABLE) | PERSONAL | set(wiki.KIND_WORDS)
-    | {"帮助", "绑定", "解绑", "隐身", "禁用", "启用", "诊断", "查", "查统计", "用户"}
+    | {"帮助", "绑定", "解绑", "隐身", "禁用", "启用"} | ADMIN_COMMANDS
 )
+# 打错子指令时拿来比对的词：大家能用的指令名和别名，对应到指令名（管理员指令不猜）
+SUGGESTABLE = {
+    word: ALIASES.get(word, word)
+    for word in (*KNOWN_COMMANDS, *ALIASES)
+    if ALIASES.get(word, word) in KNOWN_COMMANDS - ADMIN_COMMANDS
+}
+SUGGEST_CUTOFF = 0.5  # 「战技」和「战绩」正好 0.5：两个字的指令打错一个字也能猜到
+
+
+def suggest(word: str) -> list[str]:
+    """打错的子指令最像哪个指令；几个一样像就都给（最多 3 个），都不像是空列表。"""
+    scores: dict[str, float] = {}
+    for candidate, command in SUGGESTABLE.items():
+        score = SequenceMatcher(None, word, candidate).ratio()
+        if score >= SUGGEST_CUTOFF:
+            scores[command] = max(score, scores.get(command, 0.0))
+    if not scores:
+        return []
+    best = max(scores.values())
+    return sorted(command for command, score in scores.items() if score == best)[:3]
+
+
+def unknown_command(word: str) -> str:
+    """没有这个子指令时的回复：猜得到就问是不是想用那个，猜不到就给纯文字帮助。"""
+    guesses = suggest(word)
+    if not guesses:
+        return HELP
+    options = [f"/卫戍 {command}" for command in guesses]
+    which = options[0] if len(options) == 1 else "、".join(options[:-1]) + " 还是 " + options[-1]
+    return f"没有「{word}」这个指令，是想用 {which} 吗？发送 /卫戍 帮助 查看全部指令。"
+
+
 WIKI_HINT = (
     "发送 /卫戍 百科 名字，比如 /卫戍 百科 灵巧；"
     "也可以写 /卫戍 盟约 名字、/卫戍 干员 名字、/卫戍 装备 名字、/卫戍 分队 名字。"
@@ -137,6 +173,7 @@ KEEP_SEASONS = 2  # 本地存档保留最近几个赛季
 CLEANUP_SECONDS = 86400  # 图片缓存和旧播报记录每天清理一次（插件启动后第一轮轮询时先清一次）
 RESOURCE_TTL = 600  # 赛季资源对所有人一样，这么久内不重复向森空岛要
 GIVE_UP_SECONDS = 2 * 3600  # 播报 / 免打扰汇总 / 群报告连续发不出去这么久就放弃这一条，不再每轮重新出图重试
+REPORT_PATIENCE = 1800  # 自动周报 / 日报遇到森空岛拉不到时，先等后面几轮再试；过了这么久还不行就用存档发
 COMMENT_HIGHLIGHT_ONLY = "只点评有高光的对局"
 COMMENT_WAIT = 8  # 点评最多等几秒，等不到就用固定台词（同时在下载素材，一般不额外拖慢出图）
 COMMENT_PAUSE = 30 * 60  # 模型不存在、没权限、找不到这类自己好不了的错误：这么久内不再调用
@@ -145,6 +182,9 @@ COMMENT_STRIKE_PAUSE = 10 * 60  # ……就歇这么久
 _LASTING_STATUS = {401, 403, 404}
 _LASTING_ERRORS = {"NotFoundError", "PermissionDeniedError", "AuthenticationError", "ProviderNotFoundError"}
 GROUP_CONCURRENCY = 3  # 群指令同时拉几个人的战绩
+AVATAR_DAYS = 1  # 玩家头像地址多久重新问一次森空岛
+AVATAR_WAIT = 4  # 问头像最多等几秒，等不到就用上次的，不为一张头像拖住整张卡
+AVATAR_RETRY = 600  # 没问到之后这么久内不再问
 
 
 def _plugin_version() -> str:
@@ -225,12 +265,14 @@ class WeishuService:
         self._disk_loaded = False
         self._resource_digest = ""
         self._resource_lock = asyncio.Lock()
+        self._resource_down: tuple[int, httpx.TransportError | None] = (0, None)  # (超时或连不上的次数, 最近一次的错误)
         self._locks: dict[str, asyncio.Lock] = {}
         self._comment_budget: dict[tuple[str, str], int] = {}
         self._comment_pause: dict[str, tuple[float, str, str]] = {}  # 会话或模型 -> (暂停到, 错误类型, 模型)
         self._comment_strikes: dict[str, int] = {}  # 会话或模型 -> 连续失败次数
         self._comment_error: tuple[int, str, str] | None = None  # 最近一次失败：(时间, 错误类型, 模型)
         self._health: dict[str, tuple[int, str]] = {}  # uid -> (时间, 最近一次拉取出的错)，拉取成功就清掉
+        self._avatar_failed: dict[str, float] = {}  # uid -> 上次没问到头像的时间（monotonic）
         self._notices: list[tuple[Binding, Chat]] = []  # 待发的凭证失效提醒（免打扰时段先攒着）
         self._failing: dict[tuple, float] = {}  # 发不出去的播报 / 报告 -> 第一次失败的时间
         self._send_errors: dict[str, tuple[int, str, int]] = {}  # 会话 -> (最近一次失败时间, 错误类型, 已放弃几条)
@@ -261,7 +303,7 @@ class WeishuService:
     def _where(chat: Chat) -> str:
         return f"群 {chat.group_id}" if chat.group_id is not None else f"私聊 {chat.user_id}"
 
-    def _send_failed(self, key: tuple, chat: Chat, what: str, exc: Exception) -> bool:
+    def _send_failed(self, key: tuple, chat: Chat, what: str, exc: Exception, *, stage: str = "") -> bool:
         """播报、汇总、群报告发不出去（比如机器人被踢出群）时调用：记给 /卫戍 诊断 看；
         同一条连续失败超过 GIVE_UP_SECONDS 就返回 True，调用方把它记为已发，不再每轮重新出图重试。"""
         now = time.time()
@@ -272,8 +314,11 @@ class WeishuService:
         self._send_errors[where] = (int(now), type(exc).__name__, dropped)
         if give_up:
             self._failing.pop(key, None)
+        frames = [f"{Path(f.f_code.co_filename).name}:{line}/{f.f_code.co_name}"
+                  for f, line in walk_tb(exc.__traceback__)]
         logger.warning(
-            "卫戍%s%s (%s)", what, "一直发不出去，已放弃这一条" if give_up else "发送失败", type(exc).__name__
+            "卫戍%s%s (%s) stage=%s at=%s", what, "一直发不出去，已放弃这一条" if give_up else "发送失败",
+            type(exc).__name__, stage or what, " > ".join(frames[-6:]),
         )
         return give_up
 
@@ -318,7 +363,8 @@ class WeishuService:
                     reply, image = self._error_text(exc), None
                     outcome = f"出错（{type(exc).__name__}）"
                 if (reply or image) and self.allowed(chat):
-                    await self.send(chat, reply, image)
+                    with timing.phase("发送"):  # 图片经 OneBot 传给 QQ，图大、网慢时这段最长
+                        await self.send(chat, reply, image)
                     if outcome == "无回复":
                         outcome = "出图" if image else "文字"
                 elif command == "绑定" and chat.owner in self.pending:
@@ -376,7 +422,7 @@ class WeishuService:
             if args and args[0] in {"文字", "text"}:
                 return HELP, None
             return await self._help_card(chat)
-        if command in {"查", "查统计", "用户", "诊断"}:
+        if command in ADMIN_COMMANDS:
             if chat.group_id or chat.temporary_group or not self._is_plugin_admin(chat):
                 return "仅限授权管理员在私聊中使用。", None
             if command == "诊断":
@@ -419,7 +465,7 @@ class WeishuService:
                 return "已解绑卫戍协议账号，本地存档也已删除。", None
             return ("已取消本次扫码绑定。" if pending else UNBOUND), None
         if command not in PERSONAL:
-            return HELP, None
+            return unknown_command(command), None
         if binding is None:
             return UNBOUND, None
         arg = args[0] if args else ""
@@ -540,7 +586,7 @@ class WeishuService:
                 )
                 result = (
                     f"绑定成功 · QQ {chat.user_id} → {role['nickname']}（{role['channel']}）\n"
-                    f"新对局播报{'开启' if push else '关闭'}。发送 /卫戍 查询 查看赛季统计。"
+                    + self._bound_hint(chat, push)
                 )
                 outcome = "绑定成功"
             except TimeoutError:
@@ -559,6 +605,14 @@ class WeishuService:
                 self.pending.pop(chat.owner, None)
             # 指令那行只写「开始扫码」，扫码的结果记在这里。同样不记 QQ 号
             logger.info("卫戍绑定 · %s · %s · %.0f 秒", self._scene(chat), outcome, time.monotonic() - started)
+
+    @staticmethod
+    def _bound_hint(chat: Chat, push: bool) -> str:
+        """绑定成功后告诉人接下来能做什么；临时会话里用不了查询和推送，要回群里发。"""
+        if push:
+            return "新对局播报已开启。发送 /卫戍 查询 查看赛季统计。"
+        where = "回到群里发送" if chat.temporary_group is not None else "发送"
+        return f"{where} /卫戍 查询 查看赛季统计；发送 /卫戍 推送 开，打完新对局会自动播报到那个会话。"
 
     def _toggle(self, chat: Chat, arg: str) -> str:
         if arg not in ON and arg not in OFF:
@@ -590,6 +644,7 @@ class WeishuService:
     async def _resource(self, b: Binding) -> dict:
         """赛季资源（干员、装备、盟约、背景图）对所有人一样，缓存 RESOURCE_TTL 秒；
         刚重启时磁盘上那份够新就直接用。"""
+        failures = self._resource_down[0]
         async with self._resource_lock:
             now = time.monotonic()
             if self._resource_cache and now - self._resource_cache[0] < RESOURCE_TTL:
@@ -598,7 +653,13 @@ class WeishuService:
             if stored and 0 <= time.time() - stored[0] < RESOURCE_TTL:
                 self._resource_cache = (now - (time.time() - stored[0]), stored[1])
                 return stored[1]
-            resource = await self.client.get_garrison_resource(b.cred, b.uid)
+            if self._resource_down[0] > failures:
+                raise self._resource_down[1]  # 排队时前一个人刚超时，不再接着等一遍
+            try:
+                resource = await self.client.get_garrison_resource(b.cred, b.uid)
+            except httpx.TransportError as exc:
+                self._resource_down = (self._resource_down[0] + 1, exc)
+                raise
             self._resource_cache = (time.monotonic(), resource)
             if (resource.get("versionInfo") or {}).get("seasonId"):
                 await asyncio.to_thread(self._save_resource, resource)
@@ -658,16 +719,41 @@ class WeishuService:
                     raise SklandError("缺少赛季信息")
                 last = self.store.last_fetch(b.uid, season)
                 if max_age and last and time.time() - last < max_age:
-                    return resource, season, self.store.archived(b.uid, season), False
+                    with timing.phase("存档"):
+                        return resource, season, self.store.archived(b.uid, season), False
                 fetched = await self.client.get_garrison_history(b.cred, b.uid, season)
             except Exception as exc:
                 # 记下来给 /卫戍 诊断 看；原样抛出，由调用方决定怎么提示
                 self._health[b.uid] = (int(time.time()), self._classify(exc) or f"内部错误（{type(exc).__name__}）")
                 raise
             self._health.pop(b.uid, None)
-            self.store.archive(b.uid, season, fetched, int(time.time()))
-            self.store.prune_seasons(b.uid, KEEP_SEASONS)
-            return resource, season, self.store.archived(b.uid, season), True
+            with timing.phase("存档"):  # 写入新拉到的对局，再读出本赛季全部对局
+                self.store.archive(b.uid, season, fetched, int(time.time()))
+                self.store.prune_seasons(b.uid, KEEP_SEASONS)
+                return resource, season, self.store.archived(b.uid, season), True
+
+    def _outage(self, exc: Exception) -> str | None:
+        """森空岛那边的问题（超时、连不上、返回错误）翻成一句话；凭证失效和插件自己的错误返回 None。"""
+        return None if isinstance(exc, SklandAuthError) else self._classify(exc)
+
+    async def _records_or_archive(self, b: Binding, max_age: int):
+        """同 _records，但森空岛暂时拉不到、而本地有这个赛季的存档时改用存档。
+        返回 (资源, 赛季, 对局, 说明)，说明在用存档时写明原因和存下的时间，平时是空串。
+        凭证失效照常抛出：要本人重新绑定才能恢复，不能让人以为一切正常。"""
+        try:
+            resource, season, records, _ = await self._records(b, max_age)
+            return resource, season, records, ""
+        except Exception as exc:
+            reason = self._outage(exc)
+            resource = self._cached_resource()
+            season = (resource.get("versionInfo") or {}).get("seasonId") or ""
+            records = self.store.archived(b.uid, season) if reason and season else []
+            if not records:
+                raise
+        saved = self.store.last_fetch(b.uid, season)
+        when = f" {fmt_time(saved)} " if saved else "之前"
+        cause = re.split("[，。]", reason)[0]
+        return resource, season, records, f"{cause}，先用{when}存下的战绩。"
 
     async def _any_resource(self, chat: Chat) -> dict | None:
         """查百科用的赛季资源：缓存还新就直接用；否则借提问者（没绑定就借任意一位已绑定博士）的凭证拉一次。
@@ -719,18 +805,32 @@ class WeishuService:
         except Exception as exc:  # noqa: BLE001
             logger.info("卫戍素材预取失败 (%s)", type(exc).__name__)
 
-    async def _player(self, b: Binding) -> dict:
-        player = {"uid": b.uid, "nickname": b.nickname, "channel": b.channel}
-        url = self.store.avatar(b.uid, 86400)
+    async def _player(self, b: Binding, ask: bool = True) -> dict:
+        """卡片上的玩家信息。头像地址过期了就重新问一次，问不到（或 ask=False）用上次的。"""
+        url = self.store.avatar(b.uid, AVATAR_DAYS * 86400)
         if url is None:
-            try:
-                info = await self.client.get_player_info(b.cred, b.uid)
-                url = ((info.get("status") or {}).get("avatar") or {}).get("url") or ""
-                self.store.save_avatar(b.uid, url)
-            except (SklandError, httpx.HTTPError):
-                url = ""
-        player["avatar_url"] = url or None
-        return player
+            failed = self._avatar_failed.get(b.uid)
+            if ask and (failed is None or time.monotonic() - failed >= AVATAR_RETRY):
+                try:
+                    info = await asyncio.wait_for(self.client.get_player_info(b.cred, b.uid), AVATAR_WAIT)
+                    url = ((info.get("status") or {}).get("avatar") or {}).get("url") or ""
+                    self.store.save_avatar(b.uid, url)
+                    self._avatar_failed.pop(b.uid, None)
+                except (SklandError, httpx.HTTPError, TimeoutError):
+                    self._avatar_failed[b.uid] = time.monotonic()
+            if url is None:
+                url = self.store.avatar(b.uid, 10**10)
+        return {"uid": b.uid, "nickname": b.nickname, "channel": b.channel, "avatar_url": url or None}
+
+    async def _players(self, bindings: list[Binding], skip=()) -> list[dict]:
+        """几个人的玩家信息，同时问；skip 里的 uid 刚刚没拉到战绩，不再为头像等一次。"""
+        gate = asyncio.Semaphore(GROUP_CONCURRENCY)
+
+        async def one(b: Binding) -> dict:
+            async with gate:
+                return await self._player(b, ask=b.uid not in skip)
+
+        return list(await asyncio.gather(*(one(b) for b in bindings)))
 
     def _render(self, kind, resource, *args, prefix: str = "/", **kwargs):
         # 在 to_thread 里跑，分段计时照样记到发起它的指令上；渲染时兜底下载的缺图也算在这段里
@@ -770,18 +870,22 @@ class WeishuService:
         for member in record.get("chessSquad") or ():
             char_id = (member.get("chessInfo") or {}).get("charId") or member.get("charId")
             name = chars.get(char_id) or char_id
-            squad.append(name + ("（精锐）" if analysis.number(member.get("mergeLevel")) > 0 else ""))
+            squad.append(name + ("（精锐）" if chess_grade(member) > 0 else ""))
         bosses = [
             analysis.boss_name(BOSS_NAMES, b)[0] for b in record.get("acBossInfo") or () if b.get("isKilled")
         ]
         delta = analysis.trophy_delta(record)
+        played = analysis.play_time(record)
+        took = f"用时 {played // 60} 分钟" if played is not None else (
+            f"开局后中途离开过，{analysis.duration(record) // 3600} 小时后才结算"
+        )
         lines = [
             f"结果：{'模拟成功' if analysis.is_win(record) else '模拟中断'}",
-            f"模式：{analysis.mode_label(record)}，难度：{analysis.difficulty_label(record, season)}",
+            f"模式：{analysis.mode_label(record)}，难度：{analysis.difficulty_detail(record, season)}",
             f"分队：{band.get('initiatorName') or ''} {band.get('name') or ''}".strip(),
             f"阵容：{'、'.join(squad) or '无记录'}",
             f"击杀 {analysis.number(record.get('killCnt'))}，回合 {analysis.number(record.get('passRound'))}，"
-            f"用时 {analysis.duration(record) // 60} 分钟，奖杯 {'+' if delta >= 0 else ''}{delta}",
+            f"{took}，奖杯 {'+' if delta >= 0 else ''}{delta}",
         ]
         if bosses:
             lines.append(f"击败 Boss：{'、'.join(bosses)}")
@@ -926,7 +1030,7 @@ class WeishuService:
         chat: Chat | None = None,
         scope: analysis.Scope | None = None,
     ):
-        resource, season, records, _ = await self._records(binding, QUERY_REUSE_SECONDS)
+        resource, season, records, offline = await self._records_or_archive(binding, QUERY_REUSE_SECONDS)
         current = self.store.get(binding.destination)
         if not current or current.cred != binding.cred:
             return UNBOUND, None
@@ -935,7 +1039,7 @@ class WeishuService:
         if not records:
             return "本赛季还没有卫戍协议战绩。", None
         n = number(arg, 20 if admin else 10, 50 if admin else 20)
-        player = await self._player(binding)
+        player = await self._player(binding, ask=not offline)
         caption = ""
         kwargs = {}
         if kind == "对局" or (kind == "战绩" and n == 1 and not admin):
@@ -1000,43 +1104,71 @@ class WeishuService:
             rows = records[:n] if kind == "战绩" else records
             passed = sum(bool(r.get("completeState")) for r in rows)
             caption = f"{binding.nickname} · 共 {len(rows)} 场，通过 {passed} 场（{passed / len(rows):.0%}）。"
+        caption = "\n".join(line for line in (offline, caption) if line)
         image = await asyncio.to_thread(self._render, kind, resource, *args, **kwargs)
         current = self.store.get(binding.destination)
         return (caption, image) if current and current.cred == binding.cred else (UNBOUND, None)
 
     # ---------- 群玩法 ----------
-    async def _group_records(self, chat: Chat, max_age: int, max_fetch: int):
-        """本群成员（在群里用过卫戍指令的已绑定博士）的本赛季对局。超过 max_fetch 人只用存档。"""
+    async def _group_records(self, chat: Chat, max_age: int, max_fetch: int, patient: bool = False):
+        """本群成员（在群里用过卫戍指令的已绑定博士）的本赛季对局。超过 max_fetch 人只用存档。
+        返回 (资源, 赛季, [(绑定, 对局)], 没拉到所以用存档的绑定)；一个人都没绑定时资源是 None。
+        谁的凭证失效、或者森空岛拉不到，就用谁的存档，不影响别人；赛季资源也没有时才报错。
+        patient=True（自动报告）时森空岛拉不到照常报错，留到下一轮轮询再试。"""
         members = self.store.group_bindings(chat.bot_id, chat.group_id)
+        if not members:
+            return None, "", [], []
         gate = asyncio.Semaphore(GROUP_CONCURRENCY)
-        state = {"fetched": 0, "resource": None, "season": ""}
+        state = {"fetched": 0, "resource": None, "down": None}
+        failed: dict[str, Exception] = {}
 
         async def load(b: Binding):
             async with gate:
+                if state["down"]:  # 已经有人超时或连不上了，剩下的不再一个个等
+                    failed[b.uid] = state["down"]
+                    return b, None
                 age = max_age if state["fetched"] < max_fetch else 10**9
                 try:
-                    res, season, records, did_fetch = await self._records(b, age)
-                except SklandAuthError:
-                    season = state["season"]
-                    return b, (self.store.archived(b.uid, season) if season else [])
+                    res, _, records, did_fetch = await self._records(b, age)
+                except Exception as exc:
+                    if self._classify(exc) is None or (patient and self._outage(exc)):
+                        raise
+                    if isinstance(exc, httpx.TransportError):
+                        state["down"] = exc
+                    failed[b.uid] = exc
+                    return b, None
                 state["resource"] = state["resource"] or res
-                state["season"] = season
                 state["fetched"] += did_fetch
                 return b, records
 
-        out = list(await asyncio.gather(*(load(b) for b in members)))
-        return state["resource"], state["season"], out
+        out = await asyncio.gather(*(load(b) for b in members))
+        # 等所有人都拉完再取存档：先轮到的人失败时还不知道是哪个赛季
+        resource = state["resource"] or self._cached_resource()
+        season = (resource.get("versionInfo") or {}).get("seasonId") or ""
+        if failed and not season:
+            raise next(iter(failed.values()))
+        rows = [(b, self.store.archived(b.uid, season) if records is None else records) for b, records in out]
+        return resource, season, rows, [b for b in members if b.uid in failed]
+
+    @staticmethod
+    def _stale_note(stale: list[Binding]) -> str:
+        """群卡片附的一句：谁的战绩这次没更新。"""
+        if not stale:
+            return ""
+        names = "、".join(short_name(b.nickname) for b in stale[:3]) + (f" 等 {len(stale)} 人" if len(stale) > 3 else "")
+        return f"{names} 的战绩这次没能从森空岛更新，用的是之前存下的。"
 
     async def _rank(self, chat: Chat, key: str):
         label = RANK_KEYS.get(key, "奖杯" if not key else "")
         if not label:
             return "可以按 奖杯、最高、胜率、场次、击杀、本周 排行，例如 /卫戍 排行 胜率。", None
-        resource, _, members = await self._group_records(chat, max_age=900, max_fetch=8)
-        if not members or resource is None:
-            return "本群还没有绑定后用过 /卫戍 指令的博士。", None
+        resource, _, members, stale = await self._group_records(chat, max_age=900, max_fetch=8)
+        if not members:
+            return NO_MEMBERS, None
+        players = await self._players([b for b, _ in members], skip={b.uid for b in stale})
         start, end, _ = analysis.week_bounds(datetime.now(GAME_TIMEZONE))
         entries = []
-        for b, records in members:
+        for player, (_, records) in zip(players, members, strict=True):
             s = analysis.summary(records)
             week = sum(1 for r in records if start <= end_time(r) < end)
             value, sort_key = {
@@ -1047,14 +1179,14 @@ class WeishuService:
                 "平均击杀": (f"{s['avg_kills']:.0f}", (s["avg_kills"],)),
                 "本周场次": (f"{week} 局", (week, s["total"])),
             }[label]
-            entries.append({"player": await self._player(b), "summary": s, "week": week, "value": value,
+            entries.append({"player": player, "summary": s, "week": week, "value": value,
                             "sort": (s["total"] > 0, *sort_key)})
         entries.sort(key=lambda e: e["sort"], reverse=True)
         await self._prefetch(assets.card_urls(resource, players=[e["player"] for e in entries]))
         prefix = self.prefix(chat)
         note = f"只统计在本群用过 {prefix}卫戍 指令的已绑定博士" + ("；胜率榜不足 5 局的排在后面" if label == "胜率" else "")
         image = await asyncio.to_thread(self._render, "排行", resource, entries, label, note, prefix=prefix)
-        return "", image
+        return self._stale_note(stale), image
 
     def _find_member(self, chat: Chat, args: list[str], mentions) -> Binding | None:
         members = self.store.group_bindings(chat.bot_id, chat.group_id)
@@ -1077,15 +1209,17 @@ class WeishuService:
             return "发送 /卫戍 对比 @群友，或者 /卫戍 对比 昵称。", None
         if target.user_id == binding.user_id:
             return "不能和自己对比哦。", None
-        resource, _, mine, _ = await self._records(binding, 300)
-        _, _, theirs, _ = await self._records(target, 300)
+        (resource, _, mine, my_note), (_, _, theirs, their_note) = await asyncio.gather(
+            self._records_or_archive(binding, 300), self._records_or_archive(target, 300)
+        )
+        stale = [b for b, note in ((binding, my_note), (target, their_note)) if note]
         if not mine or not theirs:
             return "有一方本赛季还没有战绩。", None
-        left, right = await self._player(binding), await self._player(target)
+        left, right = await self._players([binding, target], skip={b.uid for b in stale})
         top = {s.char_id for recs in (mine, theirs) for s in analysis.operator_stats(recs)[:10]}
         await self._prefetch(assets.card_urls(resource, records=mine + theirs, char_ids=top, players=[left, right]))
         image = await asyncio.to_thread(self._render, "对比", resource, left, mine, right, theirs)
-        return "", image
+        return self._stale_note(stale), image
 
     async def _report_command(self, chat: Chat, command: str, arg: str):
         kind = "weekly" if command == "周报" else "daily"
@@ -1100,33 +1234,38 @@ class WeishuService:
                 return f"已开启本群周报，每周一 {self.settings.weekly_hour}:00 后发上周战况。", None
             return f"已开启本群日报，每天 {self.settings.daily_hour}:00 后发过去 24 小时的战况（没人打就不发）。", None
         if kind == "weekly":
-            image = await self._weekly_image(chat, 1 if arg in {"上周", "last"} else 0)
+            made = await self._weekly_image(chat, 1 if arg in {"上周", "last"} else 0)
         else:
             start, end = analysis.today_window(datetime.now(GAME_TIMEZONE))
-            image = await self._report_image(chat, start, end, "今日", "群日报", "%m-%d %H:%M")
-        return (NO_MEMBERS, None) if image is None else ("", image)
+            made = await self._report_image(chat, start, end, "今日", "群日报", "%m-%d %H:%M")
+        return made or (NO_MEMBERS, None)
 
     async def _report_image(
-        self, chat: Chat, start: int, end: int, label: str, title: str, span_fmt: str = "%m-%d", skip_empty: bool = False
+        self, chat: Chat, start: int, end: int, label: str, title: str, span_fmt: str = "%m-%d",
+        skip_empty: bool = False, patient: bool = False,
     ):
-        """群周报 / 群日报：本群（没开隐身的）成员在 [start, end) 里的战况。"""
-        resource, _, members = await self._group_records(chat, max_age=1800, max_fetch=10)
-        if not members or resource is None:
+        """群周报 / 群日报：本群（没开隐身的）成员在 [start, end) 里的战况。返回 (附的一句话, 图片)，没人可报是 None。"""
+        resource, _, members, stale = await self._group_records(chat, max_age=1800, max_fetch=10, patient=patient)
+        if not members:
             return None
         rows, awards = analysis.weekly([(b.nickname, b.user_id, records) for b, records in members], start, end)
         if skip_empty and not any(row.games for row in rows):
             return None
-        players = {b.user_id: await self._player(b) for b, _ in members}
-        await self._prefetch(assets.card_urls(resource, players=list(players.values())))
-        return await asyncio.to_thread(
+        infos = await self._players([b for b, _ in members], skip={b.uid for b in stale})
+        players = {b.user_id: info for (b, _), info in zip(members, infos, strict=True)}
+        await self._prefetch(assets.card_urls(resource, players=infos))
+        image = await asyncio.to_thread(
             self._render, "周报", resource, rows, awards, players, start, end, label, title, span_fmt
         )
+        return self._stale_note(stale), image
 
-    async def _weekly_image(self, chat: Chat, weeks_ago: int, now: float | None = None, skip_empty: bool = False):
+    async def _weekly_image(
+        self, chat: Chat, weeks_ago: int, now: float | None = None, skip_empty: bool = False, patient: bool = False
+    ):
         moment = datetime.fromtimestamp(now or time.time(), GAME_TIMEZONE)
         start, end, _ = analysis.week_bounds(moment, weeks_ago)
         label = "上周" if weeks_ago else "本周"
-        return await self._report_image(chat, start, end, label, "群周报", skip_empty=skip_empty)
+        return await self._report_image(chat, start, end, label, "群周报", skip_empty=skip_empty, patient=patient)
 
     async def _scheduled_reports(self, kind: str, period: str, make, text: str):
         """给开了这种报告、这个周期还没发过的群发报告；没人打就不发，但也记为已发。"""
@@ -1139,9 +1278,11 @@ class WeishuService:
                 continue
             key = ("report", kind, bot_id, group_id, period)
             try:
-                image = await make(chat)
-                if image is not None:
-                    await self.send(chat, text, image)
+                waited = time.time() - self._failing.get(key, time.time())
+                made = await make(chat, waited < REPORT_PATIENCE)
+                if made is not None:
+                    note, image = made
+                    await self.send(chat, f"{text}\n{note}" if note else text, image)
                 self.store.mark_report(bot_id, group_id, kind, period)
             except Exception as exc:  # noqa: BLE001 - 一个群失败不影响别的群
                 if self._send_failed(key, chat, command, exc):
@@ -1173,7 +1314,9 @@ class WeishuService:
             return
         _, _, week_id = analysis.week_bounds(moment, 1)
         await self._scheduled_reports(
-            "weekly", week_id, lambda chat: self._weekly_image(chat, 1, now, skip_empty=True), "卫戍协议 · 上周群周报"
+            "weekly", week_id,
+            lambda chat, patient: self._weekly_image(chat, 1, now, skip_empty=True, patient=patient),
+            "卫戍协议 · 上周群周报",
         )
 
     async def daily_once(self, now: float | None = None):
@@ -1184,7 +1327,9 @@ class WeishuService:
         start, end, day = analysis.day_window(moment, self.settings.daily_hour)
         await self._scheduled_reports(
             "daily", day,
-            lambda chat: self._report_image(chat, start, end, "今日", "群日报", "%m-%d %H:%M", skip_empty=True),
+            lambda chat, patient: self._report_image(
+                chat, start, end, "今日", "群日报", "%m-%d %H:%M", skip_empty=True, patient=patient
+            ),
             "卫戍协议 · 今日群日报",
         )
 
@@ -1272,25 +1417,47 @@ class WeishuService:
 
     # ---------- 给 AstrBot 模型用的战绩摘要 ----------
     async def tool_summary(self, chat: Chat, who: str = "") -> str:
-        if chat.temporary_group is not None:
-            return "临时会话里查不了卫戍战绩，请在群里或好友私聊里问。"
+        """模型工具 weishu_record 的回答。和指令一样每次记一行日志：查自己还是群友、结果、耗时；
+        不记 QQ 号，也不记查的是谁。森空岛超时、连不上时回一句说明，不让工具调用报错。"""
+        started = time.perf_counter()
         who = (who or "").strip().lstrip("@")
-        if not who or who in {"我", "自己", str(chat.user_id)}:
+        mine = not who or who in {"我", "自己", str(chat.user_id)}
+        with timing.measure() as phases:
+            try:
+                text, outcome = await self._tool_summary(chat, who, mine)
+            except Exception as exc:  # noqa: BLE001 - isolate storage and upstream failures
+                text, outcome = self._error_text(exc), f"出错（{type(exc).__name__}）"
+            detail = phases.summary()
+            logger.info(
+                "卫戍工具 战绩（%s） · %s · %s · %.0f ms%s",
+                "自己" if mine else "群友",
+                self._scene(chat),
+                outcome,
+                (time.perf_counter() - started) * 1000,
+                f"（{detail}）" if detail else "",
+            )
+        return text
+
+    async def _tool_summary(self, chat: Chat, who: str, mine: bool) -> tuple[str, str]:
+        """(给模型的战绩摘要或说明, 日志里写的结果)。"""
+        if chat.temporary_group is not None:
+            return "临时会话里查不了卫戍战绩，请在群里或好友私聊里问。", "临时会话"
+        if mine:
             target = self.store.get(chat)
             if target is None:
-                return "提问的人还没绑定森空岛，可以让他发送 /卫戍 绑定。"
+                return "提问的人还没绑定森空岛，可以让他发送 /卫戍 绑定。", "未绑定"
         elif chat.group_id is None:
-            return "私聊里只能查提问者自己的卫戍战绩。"
+            return "私聊里只能查提问者自己的卫戍战绩。", "私聊查别人"
         else:
             target = self._find_member(chat, [who], ())
             if target is None:
-                return f"没找到「{who}」：对方没绑定，或者还没在本群用过 /卫戍 指令。"
+                return f"没找到「{who}」：对方没绑定，或者还没在本群用过 /卫戍 指令。", "没找到"
         try:
-            resource, season, records, _ = await self._records(target, 300)
+            resource, season, records, offline = await self._records_or_archive(target, 300)
         except SklandAuthError:
-            return f"{target.nickname} 的森空岛凭证已失效，需要重新绑定。"
+            return f"{target.nickname} 的森空岛凭证已失效，需要重新绑定。", "凭证失效"
         if not records:
-            return f"{target.nickname} 本赛季还没有卫戍协议战绩。"
+            return f"{target.nickname} 本赛季还没有卫戍协议战绩。", "没有对局"
         s = analysis.summary(records)
         version = resource.get("versionInfo") or {}
         chars = {c.get("charId"): c.get("name") for c in resource.get("chars") or ()}
@@ -1306,7 +1473,7 @@ class WeishuService:
         marks, _ = self._context(last, records, season)
         last_line = (
             f"{analysis.local_time(last):%m-%d %H:%M} {analysis.mode_label(last)} "
-            f"{analysis.difficulty_label(last, season)} {'成功' if analysis.is_win(last) else '中断'}，"
+            f"{analysis.difficulty_detail(last, season)} {'成功' if analysis.is_win(last) else '中断'}，"
             f"奖杯 {analysis.trophy_delta(last):+d}"
         ) + (f"，高光：{'，'.join(marks)}" if marks else "")
         streak = f"{s['streak']} 连{'胜' if s['streak_win'] else '败'}"
@@ -1316,9 +1483,9 @@ class WeishuService:
             f"当前奖杯 {s['current_trophy']}，赛季最高 {s['best_trophy']}；目前 {streak}；最近 5 局：{recent}。\n"
             f"常用分队：{fav_bands or '暂无'}；本命干员：{ops or '暂无'}；已获得成就：{earned or '暂无'}。\n"
             f"最近一局：{last_line}。\n"
-            f"（数据来自森空岛，更新于 {datetime.now(GAME_TIMEZONE):%m-%d %H:%M}。"
+            f"（{offline or f'数据来自森空岛，更新于 {fmt_time(self.store.last_fetch(target.uid, season))}。'}"
             "请用你自己的口吻简短回答，不要编造这里没有的数据。）"
-        )
+        ), "用存档回答" if offline else "已回答"
 
     # ---------- 新对局播报 ----------
     async def _poll_loop(self):
@@ -1516,7 +1683,8 @@ class WeishuService:
                     f"奖杯 {sum(map(analysis.trophy_delta, rows)):+d}"
                 )
                 lines.append(line + (f"；高光：{'，'.join(marks[:3])}" if marks else ""))
-            players = {uid: await self._player(slot[0]) for uid, slot in per_player.items()}
+            infos = await self._players([slot[0] for slot in per_player.values()])
+            players = dict(zip(per_player, infos, strict=True))
             if len(per_player) == 1:
                 ((uid, (member, recs, _)),) = per_player.items()
                 rows = analysis.newest_first(recs.values())[:20]
@@ -1555,7 +1723,10 @@ class WeishuService:
             self.store.record_delivery(key, [], int(time.time()))
             return 0
         try:
-            players = [(await self._player(member), rec) for member, rec, *_ in items]
+            stage = "player"
+            infos = await self._players(members)
+            players = [(info, item[1]) for info, item in zip(infos, items, strict=True)]
+            stage = "context"
             contexts = [self._context(rec, history, season) for _, rec, _, history, _ in items]
             marks = [context[0] for context in contexts]
             umo = self.store.route(b.destination)
@@ -1565,9 +1736,11 @@ class WeishuService:
                 resource, records=recs, char_ids=chars, item_ids=item_ids,
                 players=[pl for pl, _ in players], bonds=True, portraits=len(players) == 1,
             )
+            stage = "comment_assets"
             comment, _ = await asyncio.gather(
                 self._comment(umo, b.uid, record, resource, season, marks[0]), self._prefetch(urls)
             )
+            stage = "render"
             if len(players) == 1:
                 image = await asyncio.to_thread(
                     self._render, "对局", resource, *players[0],
@@ -1585,18 +1758,22 @@ class WeishuService:
                 for member, member_marks in zip(members, marks, strict=True):
                     if member_marks:
                         label += f"\n{short_name(member.nickname)}：{'，'.join(member_marks)}"
+            stage = "ranking"
             ranks = self._rank_lines(b, [(member, rec) for member, rec, *_ in items], season)
             if ranks:
                 label += "\n" + "\n".join(ranks)
+            stage = "binding"
             if not all(self._current(member) for member in members):
                 return 0
+            stage = "send"
             if self._push_blocked(b):
                 self.store.record_delivery(key, [], int(time.time()))
                 return 0
             await self.send(b.destination, label, image)
+            stage = "record"
             self.store.record_delivery(key, members, int(time.time()))
         except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
-            if self._send_failed(key, b.destination, "播报", exc):
+            if self._send_failed(key, b.destination, "播报", exc, stage=stage):
                 self.store.record_delivery(key, [], int(time.time()))
             return 0
         self._send_ok(key, b.destination)

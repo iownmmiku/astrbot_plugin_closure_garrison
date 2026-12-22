@@ -1,7 +1,7 @@
 """打插件安装包：dist/astrbot_plugin_closure_garrison-<版本>.zip 和 dist/SHA256SUMS.txt。
 
     python tools/build_release.py            # 用 HEAD 提交里的文件
-    python tools/build_release.py v0.1.9     # 用某个标签或提交
+    python tools/build_release.py v0.1.11    # 用某个标签或提交
     python tools/build_release.py --worktree # 用工作区现在的文件（还没提交时先打包测试用）
 
 从提交打包是可复现的：同一个提交、同一个 Python（zlib）打出来的 zip 一字不差。

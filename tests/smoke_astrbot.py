@@ -410,7 +410,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
     try:
         metadata = PluginManager._load_plugin_metadata(str(ROOT))
         assert metadata and metadata.name == NAME == main_mod.PLUGIN_NAME
-        assert metadata.author == "iownmmiku" and metadata.version == "0.1.9"
+        assert metadata.author == "iownmmiku" and metadata.version == "0.1.11"
         assert metadata.display_name == "可露希尔的卫戍终端"
         checks.append("真实 PluginManager 读取 metadata.yaml：名称、作者、版本、显示名")
 
@@ -604,9 +604,12 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         assert report.startswith("卫戍校准数据（本赛季 12 局") and "击杀：最小 300" in report, report
         plugin.store.expire_fetch("100000001")
         fake.fail_next = httpx.ConnectTimeout("测试：超时")
-        _, sent = await run("/卫戍 查询")
+        _, sent = await run("/卫戍 校准")
         assert texts(sent[0][1]) == service_mod.TIMEOUT
-        checks.append("/卫戍 校准 给出真实数据分布；森空岛超时提示「响应超时」而不是笼统的失败")
+        fake.fail_next = httpx.ConnectTimeout("测试：超时")
+        _, sent = await run("/卫戍 查询")
+        assert texts(sent[0][1]).strip() == "森空岛响应超时，先用之前存下的战绩。" and pngs(sent[0][1]), texts(sent[0][1])
+        checks.append("/卫戍 校准 给出真实数据分布；森空岛超时提示「响应超时」而不是笼统的失败，有存档的查询照常出图并注明")
 
         _, sent = await run("/卫戍 状态")
         status = texts(sent[0][1])
@@ -804,7 +807,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         assert pngs(sent[0][1])
         _, sent = await run("/卫戍 诊断", sender=ADMIN, group=False)
         report = texts(sent[0][1])
-        assert report.startswith("可露希尔的卫戍终端 0.1.9 · 诊断") and "绑定 2 人" in report, report
+        assert report.startswith("可露希尔的卫戍终端 0.1.11 · 诊断") and "绑定 2 人" in report, report
         assert "森空岛连通：正常" in report and "鲍勃#2002（QQ 20002）" in report and "出错：森空岛凭证已失效" in report, report
         assert "cred-" not in report, "诊断里不能出现凭证"
         assert "Boss 名表：" in report or "boss_names.json 没收录的 Boss：" in report, report
@@ -816,7 +819,7 @@ async def run_smoke(isolation: Path, out: Path) -> None:
         checks.append("插件管理员私聊 /卫戍 诊断：数量、缓存、连通性、每个账号最近的错误（凭证失效）、Boss 名表，不含凭证")
 
         _, sent = await run("/卫戍 诊断", sender=OWNER, group=False)
-        assert texts(sent[0][1]).startswith("可露希尔的卫戍终端 0.1.9 · 诊断"), texts(sent[0][1])
+        assert texts(sent[0][1]).startswith("可露希尔的卫戍终端 0.1.11 · 诊断"), texts(sent[0][1])
         _, sent = await run("/卫戍 诊断", sender=TEMP, group=False)
         assert texts(sent[0][1]) == "仅限授权管理员在私聊中使用。"
         checks.append("AstrBot 管理员不用填 admin_ids 也能私聊 /卫戍 诊断；普通人不行")

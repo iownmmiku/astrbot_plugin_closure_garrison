@@ -82,7 +82,7 @@ class Sheet:
             else:
                 self.rect(bx + 4, y + 10, 15, 15, None, NIGHT, 2)
 
-    def header(self, title, detail="", mood=None, quip="", *, subject=None):
+    def header(self, title, detail="", mood=None, quip="", *, subject=None, played=None):
         shop = self.style == "shop"
         moon = self.style == "moon"
         ink = INK if shop else WHITE
@@ -144,7 +144,7 @@ class Sheet:
             self.blit(logo, 34, 29, 217, 41, ink)
         else:
             self.t(42, 50, "卫戍协议", 33, ink, bold=900)
-        self.t(274, 51, self.s.season_label(), 20, self.dim, 303)
+        self.t(274, 51, self.s.played_label(played) if played else self.s.season_label(), 20, self.dim, 303)
         tab = "#cb313c" if moon else self.accent
         self.rect(43, 92, 12, 26, tab)
         self.t(69, 105, self.page, 25, self.accent, 501)

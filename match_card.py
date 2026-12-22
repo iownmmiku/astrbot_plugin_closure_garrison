@@ -103,7 +103,7 @@ def level(member):
     if member["level"] is not None:
         fields.append(f"Lv.{member['level']}")
     if member["merge_level"] > 0:
-        fields.append("合体")
+        fields.append("精锐")
     elif str(member["evolve"]) in ("0", "1", "2"):
         fields.append(f"精{member['evolve']}")
     return "  ".join(fields)
@@ -127,16 +127,16 @@ class Terminal:
         self.score_label = "奖杯新高" if f"奖杯新高 {self.score}" in highlights else "奖杯"
         self.streak = next((m for m in highlights if m.endswith(("连胜", "连败"))), "")
         self.notes = [m for m in highlights if m != self.streak and m != f"奖杯新高 {self.score}"]
-        self.mode = renderer.diff_label(record) + "   /   " + renderer.mode_label(record)
+        self.mode = renderer.diff_detail(record) + "   /   " + renderer.mode_label(record)
         self.date = r.fmt_date(record.get("gameEndTs"), "%Y.%m.%d  %H:%M")
         self.count = f"{sum(bool(b.get('isKilled')) for b in self.bosses)} / {len(self.bosses)}"
-        seconds = analysis.duration(record)
+        seconds = max(0, r.duration_sec(record))
         self.stats = [
             ("击杀", record.get("killCnt") or 0),
             ("回合", record.get("passRound") or 0),
             ("同步", record.get("syncCnt") or 0),
             ("金币消耗", record.get("coinCost") or 0),
-            ("用时", f"{seconds // 60:02}:{seconds % 60:02}"),
+            ("用时", r.fmt_dur(seconds) if seconds >= 86400 else f"{seconds // 60:02}:{seconds % 60:02}"),
         ]
         self.band = renderer.band_label(record.get("bandId"))
         self.nick = player.get("nickname") or "博士"
@@ -205,7 +205,7 @@ class Terminal:
         d.rectangle((0, 0, 1200, 58), "#2933bf")
         d.line((0, 58, 1200, 58), "#8790ff", 2)
         self.blit(self.cached(self.source.season_logo_url), 39, 8, 229, 42, WHITE)
-        self.t(303, 29, self.source.season_label(), 21, WHITE, 290)
+        self.t(303, 29, self.source.played_label(self.record), 21, WHITE, 290)
         self.t(1003, 29, self.date, 23, WHITE, 324, "r")
         for i, color in enumerate(("#191e89", PINK, CYAN)):
             x = 1037 + 42 * i
