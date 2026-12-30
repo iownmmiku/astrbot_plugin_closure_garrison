@@ -181,6 +181,7 @@ COMMENT_STRIKES = 3  # 连续这么多次超时或出错……
 COMMENT_STRIKE_PAUSE = 10 * 60  # ……就歇这么久
 _LASTING_STATUS = {401, 403, 404}
 _LASTING_ERRORS = {"NotFoundError", "PermissionDeniedError", "AuthenticationError", "ProviderNotFoundError"}
+POLL_CONCURRENCY = 3
 GROUP_CONCURRENCY = 3  # 群指令同时拉几个人的战绩
 AVATAR_DAYS = 1  # 玩家头像地址多久重新问一次森空岛
 AVATAR_WAIT = 4  # 问头像最多等几秒，等不到就用上次的，不为一张头像拖住整张卡
@@ -714,7 +715,7 @@ class WeishuService:
         stored = self._stored_resource()
         return stored[1] if stored else {}
 
-    async def _records(self, b: Binding, max_age: int = 0):
+    async def _records(self, b: Binding, max_age: int = 0, *, reserve: Callable[[Binding], bool] | None = None):
         """max_age 秒内拉过就直接用存档；同一个角色同时只拉一次，后到的请求等前一次的结果。
         返回 (资源, 赛季, 本赛季全部对局（最近的在前）, 这次是否联网拉取)。"""
         lock = self._locks.setdefault(b.uid, asyncio.Lock())
@@ -725,7 +726,8 @@ class WeishuService:
                 if not season:
                     raise SklandError("缺少赛季信息")
                 last = self.store.last_fetch(b.uid, season)
-                if max_age and last and time.time() - last < max_age:
+                fresh = max_age and last and time.time() - last < max_age
+                if fresh or (reserve is not None and not reserve(b)):
                     with timing.phase("存档"):
                         return resource, season, self.store.archived(b.uid, season), False
                 fetched = await self.client.get_garrison_history(b.cred, b.uid, season)
@@ -1118,14 +1120,26 @@ class WeishuService:
     # ---------- 群玩法 ----------
     async def _group_records(self, chat: Chat, max_age: int, max_fetch: int, patient: bool = False):
         """本群成员（在群里用过卫戍指令的已绑定博士）的本赛季对局。超过 max_fetch 人只用存档。
-        返回 (资源, 赛季, [(绑定, 对局)], 没拉到所以用存档的绑定)；一个人都没绑定时资源是 None。
+        返回 (资源, 赛季, [(绑定, 对局)], 未刷新的绑定, 更新提示)；一个人都没绑定时资源是 None。
         谁的凭证失效、或者森空岛拉不到，就用谁的存档，不影响别人；赛季资源也没有时才报错。
         patient=True（自动报告）时森空岛拉不到照常报错，留到下一轮轮询再试。"""
         members = self.store.group_bindings(chat.bot_id, chat.group_id)
         if not members:
-            return None, "", [], []
+            return None, "", [], [], ""
         gate = asyncio.Semaphore(GROUP_CONCURRENCY)
-        state = {"fetched": 0, "resource": None, "down": None}
+        state = {"resource": None, "down": None}
+        limited = set()
+        remaining = max_fetch
+
+        def reserve(b: Binding) -> bool:
+            # 在账号锁内、缓存检查后同步扣减，失败的请求也计入上限。
+            nonlocal remaining
+            if remaining <= 0:
+                limited.add(b.uid)
+                return False
+            remaining -= 1
+            return True
+
         failed: dict[str, Exception] = {}
 
         async def load(b: Binding):
@@ -1133,9 +1147,8 @@ class WeishuService:
                 if state["down"]:  # 已经有人超时或连不上了，剩下的不再一个个等
                     failed[b.uid] = state["down"]
                     return b, None
-                age = max_age if state["fetched"] < max_fetch else 10**9
                 try:
-                    res, _, records, did_fetch = await self._records(b, age)
+                    res, _, records, _ = await self._records(b, max_age, reserve=reserve)
                 except Exception as exc:
                     if self._classify(exc) is None or (patient and self._outage(exc)):
                         raise
@@ -1144,7 +1157,6 @@ class WeishuService:
                     failed[b.uid] = exc
                     return b, None
                 state["resource"] = state["resource"] or res
-                state["fetched"] += did_fetch
                 return b, records
 
         out = await asyncio.gather(*(load(b) for b in members))
@@ -1153,24 +1165,43 @@ class WeishuService:
         season = (resource.get("versionInfo") or {}).get("seasonId") or ""
         if failed and not season:
             raise next(iter(failed.values()))
-        rows = [(b, self.store.archived(b.uid, season) if records is None else records) for b, records in out]
-        return resource, season, rows, [b for b in members if b.uid in failed]
+        rows, stale, errors, skipped, missing = [], [], [], [], []
+        for b, records in out:
+            if b.uid in failed or b.uid in limited:
+                stale.append(b)
+                if records is None:
+                    records = self.store.archived(b.uid, season)
+                if not records and not self.store.last_fetch(b.uid, season):
+                    missing.append(b)
+                    continue
+                (errors if b.uid in failed else skipped).append(b)
+            rows.append((b, records))
+        notes = [self._stale_note(errors)] if errors else []
+        if skipped:
+            notes.append(f"本次刷新已达 {max_fetch} 人上限，{self._names(skipped)} 使用旧存档。")
+        if missing:
+            reason = f"本次刷新已达 {max_fetch} 人上限，" if limited and not skipped else ""
+            notes.append(f"{reason}{self._names(missing)} 暂无本赛季存档，本次未计入。")
+        return resource, season, rows, stale, "\n".join(notes)
 
     @staticmethod
-    def _stale_note(stale: list[Binding]) -> str:
-        """群卡片附的一句：谁的战绩这次没更新。"""
+    def _names(members: list[Binding]) -> str:
+        names = "、".join(short_name(b.nickname) for b in members[:3])
+        return names + (f" 等 {len(members)} 人" if len(members) > 3 else "")
+
+    @classmethod
+    def _stale_note(cls, stale: list[Binding]) -> str:
         if not stale:
             return ""
-        names = "、".join(short_name(b.nickname) for b in stale[:3]) + (f" 等 {len(stale)} 人" if len(stale) > 3 else "")
-        return f"{names} 的战绩这次没能从森空岛更新，用的是之前存下的。"
+        return f"{cls._names(stale)} 的战绩这次没能从森空岛更新，用的是之前存下的。"
 
     async def _rank(self, chat: Chat, key: str):
         label = RANK_KEYS.get(key, "奖杯" if not key else "")
         if not label:
             return "可以按 奖杯、最高、胜率、场次、击杀、本周 排行，例如 /卫戍 排行 胜率。", None
-        resource, _, members, stale = await self._group_records(chat, max_age=900, max_fetch=8)
+        resource, _, members, stale, update_note = await self._group_records(chat, max_age=900, max_fetch=8)
         if not members:
-            return NO_MEMBERS, None
+            return update_note or NO_MEMBERS, None
         players = await self._players([b for b, _ in members], skip={b.uid for b in stale})
         start, end, _ = analysis.week_bounds(datetime.now(GAME_TIMEZONE))
         entries = []
@@ -1192,7 +1223,7 @@ class WeishuService:
         prefix = self.prefix(chat)
         note = f"只统计在本群用过 {prefix}卫戍 指令的已绑定博士" + ("；胜率榜不足 5 局的排在后面" if label == "胜率" else "")
         image = await asyncio.to_thread(self._render, "排行", resource, entries, label, note, prefix=prefix)
-        return self._stale_note(stale), image
+        return update_note, image
 
     def _find_member(self, chat: Chat, args: list[str], mentions) -> Binding | None:
         members = self.store.group_bindings(chat.bot_id, chat.group_id)
@@ -1251,9 +1282,9 @@ class WeishuService:
         skip_empty: bool = False, patient: bool = False,
     ):
         """群周报 / 群日报：本群（没开隐身的）成员在 [start, end) 里的战况。返回 (附的一句话, 图片)，没人可报是 None。"""
-        resource, _, members, stale = await self._group_records(chat, max_age=1800, max_fetch=10, patient=patient)
+        resource, _, members, stale, update_note = await self._group_records(chat, max_age=1800, max_fetch=10, patient=patient)
         if not members:
-            return None
+            return (update_note, None) if update_note and not skip_empty else None
         rows, awards = analysis.weekly([(b.nickname, b.user_id, records) for b, records in members], start, end)
         if skip_empty and not any(row.games for row in rows):
             return None
@@ -1263,7 +1294,7 @@ class WeishuService:
         image = await asyncio.to_thread(
             self._render, "周报", resource, rows, awards, players, start, end, label, title, span_fmt
         )
-        return self._stale_note(stale), image
+        return update_note, image
 
     async def _weekly_image(
         self, chat: Chat, weeks_ago: int, now: float | None = None, skip_empty: bool = False, patient: bool = False
@@ -1534,13 +1565,12 @@ class WeishuService:
     async def poll_once(self):
         groups = defaultdict(list)
         now = time.time()
-        for b in self.store.subscriptions():
-            if not self.allowed(b.destination) or not self._poll_due(b, now):
-                continue
+
+        async def collect(b: Binding):
             try:
                 resource, season, records = await self._history(b)
                 if not self._current(b):
-                    continue
+                    return
                 if b.season != season:
                     # A known season change establishes a fresh baseline. On a first
                     # subscription the opt-in timestamp already excludes older games.
@@ -1579,7 +1609,30 @@ class WeishuService:
                         self._notices.append((b, b.destination))  # 群里订阅的在群里 @本人
             except Exception as exc:  # noqa: BLE001 - isolate OneBot, storage and upstream failures
                 logger.warning("卫戍战绩拉取失败 (%s)", type(exc).__name__)
-            await asyncio.sleep(1.2)
+
+        # 等待慢账号时允许下一位开始。所有任务结束后再统一合并组队战报。
+        pending = iter(self.store.subscriptions())
+        start_lock = asyncio.Lock()
+        next_start = 0.0
+
+        async def worker():
+            nonlocal next_start
+            while True:
+                async with start_lock:
+                    for b in pending:
+                        if self.allowed(b.destination) and self._poll_due(b, now):
+                            break
+                    else:
+                        return
+                    delay = next_start - time.monotonic()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    if not self._current(b):
+                        continue
+                    next_start = time.monotonic() + 1.2
+                await collect(b)
+
+        await asyncio.gather(*(worker() for _ in range(POLL_CONCURRENCY)))
 
         quiet = self.settings.quiet_hours
         if quiet and analysis.in_quiet(now, quiet):

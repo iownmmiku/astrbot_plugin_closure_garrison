@@ -1144,6 +1144,75 @@ def _group_service(store, failing, exc, avatars=None):
     return service, drawn, calls
 
 
+def test_group_refresh_limit_includes_inflight_and_failed_requests():
+    async def run(limit):
+        tmp, store = make_store()
+        with tmp:
+            service, _ = make_service(store)
+            season = "act3autochess"
+            group = store_mod.Chat(9, 1, 77)
+            for i in range(1, limit + 4):
+                store.save(binding(str(i), i))
+                store.touch_member(9, 77, i)
+            store.archive("1", season, [], int(time.time()))
+            store.archive("2", season, [rec(2, NOW - 5000)], NOW - 5000)
+            old = str(limit + 2)
+            store.archive(old, season, [rec(3, NOW - 5000)], NOW - 5000)
+            calls = []
+
+            async def fetch(cred, uid, season_id):
+                calls.append(uid)
+                await asyncio.sleep(0.01)
+                if uid == "2":
+                    raise service_mod.SklandAuthError("expired")
+                return []
+
+            service.client.get_garrison_history = fetch
+            _, _, rows, stale, note = await service._group_records(group, 900, limit)
+            assert len(calls) == limit and "1" not in calls, calls
+            assert len(rows) == limit + 2 and len(stale) == 3, (rows, note)
+            assert "之前存下的" in note and f"博士{old} 使用旧存档" in note, note
+            assert f"博士{limit + 3} 暂无" in note and f"{limit} 人上限" in note, note
+
+    for limit in (8, 10):
+        asyncio.run(run(limit))
+
+
+def test_poll_overlaps_slow_users_but_limits_concurrency():
+    async def run():
+        tmp, store = make_store()
+        with tmp:
+            service, _ = make_service(store)
+            for i in range(1, 7):
+                store.save(binding(str(i), i))
+            active = peak = 0
+            calls = []
+            ready = asyncio.Event()
+            sleep = asyncio.sleep
+
+            async def history(b):
+                nonlocal active, peak
+                calls.append(b.uid)
+                active += 1
+                peak = max(peak, active)
+                if active == 3:
+                    ready.set()
+                await ready.wait()
+                await sleep(0)
+                active -= 1
+                return {}, b.season, []
+
+            service._history = history
+            service_mod.asyncio.sleep = lambda *_: sleep(0)
+            try:
+                await asyncio.wait_for(service.poll_once(), 5)
+            finally:
+                service_mod.asyncio.sleep = sleep
+            assert peak == 3 and sorted(calls) == list("123456"), (peak, calls)
+
+    asyncio.run(run())
+
+
 def test_one_failing_member_does_not_spoil_group_cards():
     import httpx
 
